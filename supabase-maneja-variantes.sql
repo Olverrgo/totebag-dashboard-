@@ -37,15 +37,25 @@ COMMENT ON COLUMN productos.maneja_variantes IS
   'false = el inventario vive en productos.stock (venta a nivel producto). '
   'Es la fuente de verdad: NO derivar de "existen variantes activas".';
 
--- 2) Backfill por EVIDENCIA. Marcamos true solo donde hay señal real de que el
---    producto opera por variante. Cuatro señales, cualquiera basta:
+-- 2) Backfill por EVIDENCIA, con una regla que manda sobre todas las demás:
+--
+--    SIN VARIANTES ACTIVAS → maneja_variantes = false, SIEMPRE.
+--    No es heurística: si no hay variantes activas, el stock no puede vivir ahí.
+--    El histórico NO puede votar aquí. (Verificado ago-2026 contra la base real:
+--    "Edrecolchas ligeras" (id 13) tiene 6 movimientos con variante y 1 config por
+--    variante de cuando operaba así; su variante se desactivó en jul-2026 y hoy el
+--    stock vive en productos.stock. Dejar votar al histórico lo habría marcado
+--    true y habría vuelto a bloquear su venta — la regresión exacta que ya
+--    habíamos arreglado.)
+--
+--    CON variantes activas, marcamos true si hay señal de que el stock vive ahí:
 --      a) alguna variante activa tiene piezas (taller o consignación)
 --      b) hay 2+ variantes activas (varios colores/tallas de verdad)
---      c) existe patrón de corte por variante (costeo diferenciado por variante)
+--      c) existe patrón de corte por variante (costeo diferenciado)
 --      d) hay histórico de movimientos con variante_id
 --
---    Un producto con UNA sola variante activa, vacía, sin costeo propio y sin
---    histórico = variante fantasma → queda en false, que es justo el arreglo.
+--    Una sola variante activa, vacía, sin costeo propio y sin histórico =
+--    variante fantasma → queda en false, que es justo el arreglo.
 WITH senales AS (
   SELECT
     p.id,
@@ -64,6 +74,7 @@ UPDATE productos p
    SET maneja_variantes = true
   FROM senales s
  WHERE s.id = p.id
+   AND s.var_activas > 0            -- ← candado: sin variantes activas, jamás true
    AND (s.var_con_piezas > 0
      OR s.var_activas >= 2
      OR s.configs_por_variante > 0
@@ -91,6 +102,18 @@ SELECT
 FROM productos p
 WHERE p.activo
 ORDER BY diagnostico DESC, p.linea_nombre;
+
+--    OJO — descuadres reales detectados el 2026-08-11 (stock PARTIDO entre el
+--    producto y sus variantes). El backfill los deja en `true` porque las piezas
+--    de verdad están en la variante, pero el `productos.stock` residual sigue ahí
+--    y reaparecería si algún día pasas el producto a GENERAL:
+--      • id 22 "Fundas acolchadas para almohada": productos.stock=6 vs v53 stock=2
+--      • id 44 "Cojines decorativos capitonados":  productos.stock=2 vs v177 stock=28
+--      • id 20 "Fundas de almohada estandar": productos.stock_consignacion=31 con
+--        las 5 variantes activas en consignación 0 (la consignación quedó a nivel
+--        producto y el stock en variantes)
+--    Estos NO se tocan aquí: requieren conteo físico para decidir cuál número es
+--    el bueno. Cuadrarlos con un ajuste manual, no adivinando.
 
 -- 4) Para corregir a mano lo que el backfill haya adivinado mal:
 --    UPDATE productos SET maneja_variantes = false WHERE id = <id>;  -- vender general
