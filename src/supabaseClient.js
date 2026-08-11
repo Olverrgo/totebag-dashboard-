@@ -526,15 +526,20 @@ export const getProductos = async (categoriaId = null, subcategoriaId = null) =>
     data.forEach(prod => {
       // Stock de variantes (lógica existente)
       const variantesActivas = (prod.variantes || []).filter(v => v.activo !== false);
-      if (variantesActivas.length > 0) {
-        prod.stock_variantes = variantesActivas.reduce((sum, v) => sum + (v.stock || 0), 0);
-        prod.stock_consignacion_variantes = variantesActivas.reduce((sum, v) => sum + (v.stock_consignacion || 0), 0);
-        prod.tiene_variantes = true;
-      } else {
-        prod.stock_variantes = 0;
-        prod.stock_consignacion_variantes = 0;
-        prod.tiene_variantes = false;
-      }
+      prod.stock_variantes = variantesActivas.reduce((sum, v) => sum + (v.stock || 0), 0);
+      prod.stock_consignacion_variantes = variantesActivas.reduce((sum, v) => sum + (v.stock_consignacion || 0), 0);
+
+      // `tiene_variantes` = ¿el inventario de este producto vive en las variantes?
+      // La fuente de verdad es la columna `productos.maneja_variantes`, NO "existe
+      // alguna variante activa". Derivarlo de la existencia de variantes es lo que
+      // producía la VARIANTE FANTASMA: un producto con stock propio + una variante
+      // activa vacía quedaba en modo variantes, exigía elegir una y bloqueaba la
+      // venta con 0 piezas. Ver supabase-maneja-variantes.sql.
+      // Fallback al comportamiento anterior solo si la columna aún no existe
+      // (base sin migrar), para no romper en ese intervalo.
+      prod.tiene_variantes = prod.maneja_variantes != null
+        ? prod.maneja_variantes === true
+        : variantesActivas.length > 0;
 
       // Costo calculado on-the-fly (solo manufactura)
       prod.costo_calculado_por_variante = {};
@@ -556,12 +561,15 @@ export const getProductos = async (categoriaId = null, subcategoriaId = null) =>
           const config = configsVigentes.find(c => c.variante_id === varianteId)
             || configsVigentes.find(c => c.variante_id === null);
 
-          // Merma del patrón de corte aplica a TODOS los materiales de la receta
-          // (decisión Rigo + Gemini en Fase 6). Si en el futuro se necesita
-          // excluir algún material de la merma, agregar flag `aplica_merma` en
-          // `recetas` o en `materiales`.
+          // Merma SOLO en telas (regla de Rigo, ago-2026). La merma es desperdicio
+          // de CORTE: al tender y cortar una tela sobran retazos. Un consumible
+          // (hilo, resorte, relleno) no se corta, así que no merma — antes se le
+          // aplicaba igual y sobrecosteaba cada pieza.
+          // El "es cortable" se decide por `materiales.categoria === 'tela'`, que es
+          // la misma señal que usa el resto del código (selector de tela en órdenes).
           const merma = parseFloat(config?.porcentaje_desperdicio) || 0;
           const factorMerma = 1 + (merma / 100);
+          const factorDe = (mat) => (mat?.categoria === 'tela' ? factorMerma : 1);
 
           // 1. Costo de INSUMOS + telas SECUNDARIAS de la receta.
           // La tela PRIMARIA (la del patrón de corte) NO se suma aquí: viene del
@@ -575,7 +583,7 @@ export const getProductos = async (categoriaId = null, subcategoriaId = null) =>
             .reduce((sum, r) => {
               const cantidadBase = parseFloat(r.cantidad) || 0;
               const precio = parseFloat(r.material?.costo_unitario) || 0;
-              return sum + cantidadBase * factorMerma * precio;
+              return sum + cantidadBase * factorDe(r.material) * precio;
             }, 0);
 
           // 2. Costo de la tela principal (desde configuración de corte)
@@ -623,30 +631,49 @@ export const getProductos = async (categoriaId = null, subcategoriaId = null) =>
 };
 
 // Crear producto
+// El front se despliega con `git push` (Vercel) pero el SQL se corre aparte, así
+// que puede haber una ventana en la que el código ya manda una columna que la
+// base todavía no tiene. PostgREST responde PGRST204 y tumba el guardado COMPLETO
+// — perderías el producto entero por un campo nuevo. Aquí quitamos la columna que
+// no existe y reintentamos: se guarda todo lo demás y se reporta qué se omitió.
+const COLUMNA_DESCONOCIDA = /Could not find the '([^']+)' column/i;
+
+const guardarTolerante = async (ejecutar, payload) => {
+  const intento = { ...payload };
+  const columnasOmitidas = [];
+
+  // Un reintento por columna faltante; el tope evita cualquier bucle.
+  for (let i = 0; i <= 5; i++) {
+    const res = await ejecutar(intento);
+    const nombre = res.error?.message?.match(COLUMNA_DESCONOCIDA)?.[1];
+    if (nombre && Object.prototype.hasOwnProperty.call(intento, nombre)) {
+      console.warn(`[schema] La base aún no tiene la columna "${nombre}"; se guarda sin ella. Falta correr la migración.`);
+      columnasOmitidas.push(nombre);
+      delete intento[nombre];
+      continue;
+    }
+    return { data: res.data, error: handleRLSError(res.error), columnasOmitidas };
+  }
+  return { data: null, error: { message: 'Demasiadas columnas desconocidas al guardar' }, columnasOmitidas };
+};
+
 export const createProducto = async (producto) => {
   if (!supabase) return { data: null, error: 'Supabase no configurado' };
 
-  const { data, error } = await supabase
-    .from('productos')
-    .insert([producto])
-    .select()
-    .single();
-
-  return { data, error: handleRLSError(error) };
+  return guardarTolerante(
+    (payload) => supabase.from('productos').insert([payload]).select().single(),
+    producto
+  );
 };
 
 // Actualizar producto
 export const updateProducto = async (id, updates) => {
   if (!supabase) return { data: null, error: 'Supabase no configurado' };
 
-  const { data, error } = await supabase
-    .from('productos')
-    .update(updates)
-    .eq('id', id)
-    .select()
-    .single();
-
-  return { data, error: handleRLSError(error) };
+  return guardarTolerante(
+    (payload) => supabase.from('productos').update(payload).eq('id', id).select().single(),
+    updates
+  );
 };
 
 // Eliminar producto (soft delete)
@@ -2297,6 +2324,45 @@ export const registrarDevolucionConsignacion = async (movimiento, datosDevolucio
 // consignación → resta de taller y suma a stock_consignacion.
 // Lee el stock de taller disponible (FRESCO) de una línea, para validar
 // que no se venda/consigne más de lo que hay antes de crear la venta.
+// ¿Este producto maneja su inventario por variante? La fuente de verdad es la
+// columna `productos.maneja_variantes` (ver supabase-maneja-variantes.sql). Si
+// la base todavía no está migrada, cae al comportamiento anterior ("¿existe
+// alguna variante activa?") para no romper en el intervalo.
+const manejaVariantes = async (productoId) => {
+  const { data, error } = await supabase
+    .from('productos')
+    .select('maneja_variantes')
+    .eq('id', productoId)
+    .single();
+  if (!error && data && data.maneja_variantes != null) return data.maneja_variantes === true;
+
+  const { data: vars } = await supabase
+    .from('variantes_producto')
+    .select('id')
+    .eq('producto_id', productoId)
+    .eq('activo', true)
+    .limit(1);
+  return !!(vars && vars.length > 0);
+};
+
+// Normaliza una línea al modo REAL del producto, para que el stock se lea y se
+// descuente siempre del mismo lugar:
+//   maneja variantes  → exige variante (sin ella no se puede tocar stock)
+//   NO maneja         → opera a nivel producto e IGNORA la variante que venga
+//                       (ahí las variantes son catálogo, no inventario)
+// Devuelve { varianteId, error }. Un `error` significa "esta línea no se puede
+// procesar" y debe rechazarse ANTES de crear nada.
+const resolverLineaVariante = async (productoId, varianteId, nombre) => {
+  const porVariante = await manejaVariantes(productoId);
+  if (porVariante) {
+    if (!varianteId) {
+      return { varianteId: null, error: { message: `"${nombre || 'Producto'}" maneja variantes: debes elegir una variante` } };
+    }
+    return { varianteId, error: null };
+  }
+  return { varianteId: null, error: null };
+};
+
 const getStockTallerLinea = async (productoId, varianteId) => {
   if (varianteId) {
     const { data } = await supabase
@@ -2374,29 +2440,20 @@ export const registrarVentaMultiple = async (header, lineas) => {
     const precio = parseFloat(l.precio_unitario) || 0;
     const total = cantidad * precio;
     const productoId = (l.producto_id === '' || l.producto_id == null) ? null : parseInt(l.producto_id);
-    const varianteId = (l.variante_id === '' || l.variante_id == null) ? null : parseInt(l.variante_id);
+    const varianteIdCrudo = (l.variante_id === '' || l.variante_id == null) ? null : parseInt(l.variante_id);
 
     if (!productoId || cantidad <= 0) {
       resultados.push({ linea: l, ok: false, error: { message: 'Línea inválida (producto o cantidad)' } });
       continue;
     }
 
-    // Guard: si el producto tiene variantes activas pero no se eligió una,
-    // NO se puede ajustar stock (viviría en la variante, no en productos.stock).
-    // Rechazar la línea ANTES de crear venta/movimiento para no dejar una venta
-    // sin su descuento de stock. (El fix de fondo es que la UI exija variante.)
-    if (!varianteId) {
-      const { data: vars } = await supabase
-        .from('variantes_producto')
-        .select('id')
-        .eq('producto_id', productoId)
-        .eq('activo', true)
-        .limit(1);
-      if (vars && vars.length > 0) {
-        resultados.push({ linea: l, ok: false, error: { message: `"${l.producto_nombre || 'Producto'}" tiene variantes: debes elegir una variante` } });
-        continue;
-      }
-    }
+    // Alinear la línea al modo del producto (`maneja_variantes`) ANTES de crear
+    // venta/movimiento, para no dejar nunca una venta sin su descuento de stock.
+    // Si el producto NO maneja variantes, la variante que venga se descarta: el
+    // stock vive en `productos.stock` y de ahí se descuenta.
+    const modo = await resolverLineaVariante(productoId, varianteIdCrudo, l.producto_nombre);
+    if (modo.error) { resultados.push({ linea: l, ok: false, error: modo.error }); continue; }
+    const varianteId = modo.varianteId;
 
     // Guard: no vender más que el stock disponible (taller). Tanto venta directa
     // como consignación salen del stock de taller. Se lee FRESCO: si el mismo
@@ -3514,7 +3571,7 @@ export const completarOrdenProduccion = async (ordenId) => {
     .from('ordenes_produccion')
     .select(`
       *,
-      producto:productos(id, linea_nombre, stock, costo_unitario),
+      producto:productos(id, linea_nombre, stock, costo_unitario, es_manufacturado),
       variante:variantes_producto(id, material, color, talla, sku, stock, stock_consignacion, costo_unitario),
       materiales_usados(
         id, material_id, cantidad_planeada, cantidad_real, costo_unitario,
@@ -3531,15 +3588,64 @@ export const completarOrdenProduccion = async (ordenId) => {
 
   let costoTotal = 0;
 
-  // 2. Descontar stock de cada material y crear movimientos
-  for (const mu of orden.materiales_usados) {
+  const materialesUsados = orden.materiales_usados || [];
+
+  // 1.b GUARDA: una orden de producto manufacturado SIN materiales que descontar
+  // subiría el stock terminado sin consumir nada (descuadre silencioso de materia
+  // prima). Se bloquea aquí, que es el último punto antes de tocar inventario.
+  if (materialesUsados.length === 0 && orden.producto?.es_manufacturado !== false) {
+    return {
+      data: null,
+      error: {
+        message: 'Esta orden no tiene materiales cargados, así que completarla subiría el stock terminado sin descontar materia prima.\n\n'
+          + 'Carga la receta o el patrón de corte del producto y vuelve a generar la orden.'
+      }
+    };
+  }
+
+  // 2.a PRE-VALIDACIÓN: revisar TODOS los materiales ANTES de escribir nada.
+  // El descuento de abajo va escribiendo conforme itera (no es transaccional),
+  // así que fallar a la mitad dejaría la orden medio descontada. Antes esto no
+  // se validaba y el descuento hacía `Math.max(0, stock - cantidad)`: si no
+  // alcanzaba, el stock se clampaba a 0 en silencio mientras el movimiento
+  // registraba la cantidad completa — stock y movimientos quedaban peleados.
+  const insuficientes = [];
+  for (const mu of materialesUsados) {
+    const cantidadFinal = mu.cantidad_real != null ? mu.cantidad_real : mu.cantidad_planeada;
+    const disponible = parseFloat(mu.material?.stock) || 0;
+    if (cantidadFinal > disponible) {
+      insuficientes.push({
+        nombre: mu.material?.nombre || `Material ${mu.material_id}`,
+        necesita: cantidadFinal,
+        disponible,
+        faltan: Math.round((cantidadFinal - disponible) * 100) / 100
+      });
+    }
+  }
+  if (insuficientes.length > 0) {
+    const lista = insuficientes
+      .map(m => `• ${m.nombre}: necesita ${m.necesita}, hay ${m.disponible} (faltan ${m.faltan})`)
+      .join('\n');
+    return {
+      data: null,
+      error: {
+        message: `No se puede completar: falta materia prima para ${insuficientes.length} material(es).\n\n${lista}\n\n`
+          + 'Registra la compra, o si ya tienes el material físicamente, ajusta su stock en Materiales y vuelve a completar.'
+      }
+    };
+  }
+
+  // 2.b Descontar stock de cada material y crear movimientos
+  for (const mu of materialesUsados) {
     const cantidadFinal = mu.cantidad_real != null ? mu.cantidad_real : mu.cantidad_planeada;
     const costoUnit = parseFloat(mu.material.costo_unitario) || 0;
     const costoLinea = cantidadFinal * costoUnit;
     costoTotal += costoLinea;
 
-    // Descontar stock del material
-    const nuevoStock = Math.max(0, (parseFloat(mu.material.stock) || 0) - cantidadFinal);
+    // Descontar stock del material. Sin clamp: la pre-validación de arriba ya
+    // garantiza que alcanza, así que un negativo aquí sería un bug real que
+    // preferimos ver antes que esconder en un Math.max(0, …).
+    const nuevoStock = (parseFloat(mu.material.stock) || 0) - cantidadFinal;
     const { error: errMat } = await supabase
       .from('materiales')
       .update({ stock: nuevoStock })
@@ -3667,17 +3773,29 @@ export const calcularMaterialesProduccion = async (productoId, varianteId, canti
   const config = (configs || []).find(c => c.variante_id === vId)
               || (configs || []).find(c => c.variante_id === null) || null;
 
+  // Merma SOLO en telas, igual que el costeo en `calcularVariante` — las dos
+  // fórmulas tienen que decir lo mismo o cobras sobre una cantidad y descuentas
+  // otra. Antes el consumo NO aplicaba merma a los materiales de receta mientras
+  // el costo sí, y la diferencia se acumulaba en cada producción.
+  // (La tela del PATRÓN no pasa por aquí: su `total_metros_lineales` ya trae la
+  //  merma incorporada desde el trigger, así que no se re-aplica.)
+  const mermaPct = parseFloat(config?.porcentaje_desperdicio) || 0;
+  const factorMermaTela = 1 + (mermaPct / 100);
+
   // Líneas base desde la receta (mismo criterio que el wizard): solo materiales de
   // la variante o globales; los OPCIONALES (telas alternativas) no se planean auto.
   let lineas = (recetas || [])
     .filter(r => r.variante_id === null || r.variante_id === vId)
     .map(r => {
       const opcional = r.opcional === true;
-      const porPieza = parseFloat(r.cantidad) || 0;
+      const categoria = r.material?.categoria || 'otro';
+      const factor = categoria === 'tela' ? factorMermaTela : 1;
+      const porPieza = (parseFloat(r.cantidad) || 0) * factor;
       return {
         material_id: r.material_id,
         nombre: r.material?.nombre || '',
         unidad: r.material?.unidad || '',
+        categoria,
         cantidad_por_pieza: porPieza,
         cantidad_total: opcional ? 0 : porPieza * qty,
         costo_unitario: parseFloat(r.material?.costo_unitario) || 0,
@@ -3693,13 +3811,14 @@ export const calcularMaterialesProduccion = async (productoId, varianteId, canti
     if (idx === -1) {
       const { data: mat } = await supabase
         .from('materiales')
-        .select('id, nombre, unidad, costo_unitario, stock')
+        .select('id, nombre, unidad, costo_unitario, stock, categoria')
         .eq('id', config.material_id)
         .single();
       lineas.unshift({
         material_id: config.material_id,
         nombre: mat?.nombre || 'Tela principal',
         unidad: mat?.unidad || 'metros',
+        categoria: mat?.categoria || 'tela',
         cantidad_por_pieza: metros,
         cantidad_total: metros * qty,
         costo_unitario: parseFloat(mat?.costo_unitario) || 0,
@@ -3719,8 +3838,37 @@ export const calcularMaterialesProduccion = async (productoId, varianteId, canti
     .filter(l => l.cantidad_total > l.stock_disponible)
     .map(l => ({ ...l, faltan_mp: Math.round((l.cantidad_total - l.stock_disponible) * 100) / 100 }));
 
+  // Un plan VACÍO no es "hay materia prima de sobra": es que no sabemos qué
+  // consume este producto (sin receta y sin patrón de corte con material, o con
+  // todas sus telas marcadas como opcionales). Producir así sube el stock
+  // terminado sin descontar un solo metro. Se reporta aparte para que quien
+  // crea la orden lo bloquee — `hayMateriaPrima` NO puede ser true aquí.
+  const sinMateriales = planeadas.length === 0;
+
+  // Productos "alternativa": varias telas en la receta marcadas `opcional`, de las
+  // que se usa UNA (se marcaron así en may-2026 para que el costeo no las sumara
+  // todas). Como los opcionales se planean en cero, si el patrón de corte tampoco
+  // aporta tela, la orden saldría con hilo y resorte pero SIN un metro de tela —
+  // y el plan no está vacío, así que `sinMateriales` no lo atrapa.
+  // Aquí nadie puede decidir cuál tela va: el flujo desde cotización no pregunta.
+  // Se reporta para bloquear la orden y que la tela se defina a mano.
+  const telasAlternativas = lineas
+    .filter(l => l.es_opcional && l.categoria === 'tela')
+    .map(l => ({ material_id: l.material_id, nombre: l.nombre, unidad: l.unidad }));
+  const hayTelaEnPlan = planeadas.some(l => l.categoria === 'tela' || l.es_principal);
+  const telaSinElegir = telasAlternativas.length > 0 && !hayTelaEnPlan;
+
   return {
-    data: { lineas: planeadas, costoTotal, faltantesMP, hayMateriaPrima: faltantesMP.length === 0, tieneConfig: !!config },
+    data: {
+      lineas: planeadas,
+      costoTotal,
+      faltantesMP,
+      sinMateriales,
+      telaSinElegir,
+      telasAlternativas,
+      hayMateriaPrima: !sinMateriales && !telaSinElegir && faltantesMP.length === 0,
+      tieneConfig: !!config
+    },
     error: null
   };
 };
@@ -3745,6 +3893,19 @@ export const generarOrdenesDesdeFaltantes = async (faltantes, cotizacion) => {
     // Blindaje: ignorar faltantes sin producto real (línea fantasma).
     if (!f.producto_id) { resultados.push({ faltante: f, status: 'invalido' }); continue; }
 
+    // Solo se PRODUCE lo que se manufactura. Un producto de reventa (dulces,
+    // botanas) no tiene receta ni patrón: su orden se completaría sin descontar
+    // nada y crearía stock de la nada. Esos se reponen comprando (Resurtir).
+    const { data: prodInfo } = await supabase
+      .from('productos')
+      .select('es_manufacturado')
+      .eq('id', f.producto_id)
+      .single();
+    if (prodInfo && prodInfo.es_manufacturado !== true) {
+      resultados.push({ faltante: f, status: 'no_manufacturado' });
+      continue;
+    }
+
     // Anti-duplicado: si ya existe una orden ABIERTA (no completada/cancelada) para esta
     // misma cotización + producto + variante, reusarla en vez de crear otra. Evita que
     // reintentar "Vender" genere órdenes repetidas y produzca stock de más.
@@ -3767,6 +3928,19 @@ export const generarOrdenesDesdeFaltantes = async (faltantes, cotizacion) => {
 
     const { data: calc, error: errCalc } = await calcularMaterialesProduccion(f.producto_id, f.variante_id, qty);
     if (errCalc) { resultados.push({ faltante: f, status: 'error', mensaje: errCalc.message || 'Error calculando materiales' }); continue; }
+
+    // No sabemos qué consume → no se crea la orden. Producir a ciegas sube el
+    // stock terminado sin descontar materia prima (descuadre silencioso).
+    if (calc.sinMateriales) {
+      resultados.push({ faltante: f, status: 'sin_receta' });
+      continue;
+    }
+
+    // Tela alternativa sin resolver → la orden consumiría insumos pero no tela.
+    if (calc.telaSinElegir) {
+      resultados.push({ faltante: f, status: 'tela_sin_elegir', telasAlternativas: calc.telasAlternativas });
+      continue;
+    }
 
     // Sin materia prima suficiente → no se crea la orden; se reporta qué falta comprar.
     if (!calc.hayMateriaPrima) {
@@ -3799,7 +3973,7 @@ export const generarOrdenesDesdeFaltantes = async (faltantes, cotizacion) => {
   }
 
   const creadas = resultados.filter(r => r.status === 'creada').length;
-  const bloqueadas = resultados.filter(r => r.status === 'sin_materia_prima').length;
+  const bloqueadas = resultados.filter(r => ['sin_materia_prima', 'sin_receta', 'no_manufacturado', 'tela_sin_elegir'].includes(r.status)).length;
   const reutilizadas = resultados.filter(r => r.status === 'ya_existe').length;
   return { data: resultados, creadas, bloqueadas, reutilizadas, error: null };
 };
@@ -4238,17 +4412,39 @@ export const convertirCotizacionEnVenta = async (cotizacion, opciones = {}) => {
   // variante puede ir en 2 líneas — y la comparamos contra el stock de taller. Si
   // algo falta, NO creamos ninguna venta, NO damos de alta cliente y NO sellamos:
   // devolvemos `faltantes` para decidir (¿hay stock? ¿se genera orden de producción?).
+  //
+  // El pre-chequeo resuelve cada línea al modo REAL del producto con la MISMA
+  // regla que usa `registrarVentaMultiple` (`maneja_variantes`). Antes no lo
+  // hacía: leía stock a nivel producto para líneas sin variante y las dejaba
+  // pasar, pero la venta las rechazaba adentro por "tiene variantes" → se creaba
+  // la venta y quedaba PARCIAL. Las dos validaciones tienen que decir lo mismo,
+  // o el todo-o-nada no es tal.
   const demanda = new Map();
+  const noResolubles = [];
   for (const d of detalle) {
     if (d.producto_id == null) continue; // blindaje: ignorar línea fantasma
-    const key = `${d.producto_id}::${d.variante_id ?? ''}`;
+    const nombre = d.descripcion || d.productos?.linea_nombre || 'Producto';
+    const varianteIdCrudo = (d.variante_id === '' || d.variante_id == null) ? null : parseInt(d.variante_id);
+    const modo = await resolverLineaVariante(d.producto_id, varianteIdCrudo, nombre);
+    if (modo.error) { noResolubles.push(modo.error.message); continue; }
+
+    const key = `${d.producto_id}::${modo.varianteId ?? ''}`;
     const prev = demanda.get(key) || {
-      producto_id: d.producto_id, variante_id: d.variante_id,
-      nombre: d.descripcion || d.productos?.linea_nombre || 'Producto', cantidad: 0
+      producto_id: d.producto_id, variante_id: modo.varianteId,
+      nombre, cantidad: 0
     };
     prev.cantidad += parseInt(d.cantidad) || 0;
     demanda.set(key, prev);
   }
+
+  // Líneas que la venta rechazaría: abortamos ANTES de crear nada.
+  if (noResolubles.length > 0) {
+    return {
+      data: null, folio: null, okCount: 0, total: detalle.length, faltantes: [],
+      error: { message: `No se puede convertir: ${noResolubles.length} línea(s) necesitan variante.\n\n${noResolubles.map(m => '• ' + m).join('\n')}\n\nEdita la cotización y elige la variante, o marca el producto como "no maneja variantes" si se vende general.` }
+    };
+  }
+
   const faltantes = [];
   for (const d of demanda.values()) {
     const disponible = await getStockTallerLinea(d.producto_id, d.variante_id);

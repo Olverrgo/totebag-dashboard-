@@ -329,6 +329,33 @@ const ProducirFaltantesModal = ({ cotizacion, faltantes, onClose }) => {
                       </ul>
                     </div>
                   )}
+                  {r.status === 'sin_receta' && (
+                    <div style={{ color: '#C0392B', fontSize: '12px' }}>
+                      🔴 No se creó la orden: este producto no tiene receta ni patrón de corte con material,
+                      así que producirlo subiría el stock sin descontar materia prima.
+                      Cárgale la receta o el patrón en <b>Producción</b> y vuelve a intentar.
+                    </div>
+                  )}
+                  {r.status === 'tela_sin_elegir' && (
+                    <div style={{ color: '#C0392B', fontSize: '12px' }}>
+                      🔴 No se creó la orden: este producto usa <b>una</b> de varias telas alternativas y aquí no hay
+                      dónde elegirla, así que la orden habría consumido insumos pero <b>nada de tela</b>.
+                      Créala desde <b>Producción</b> (ahí sí eliges la tela), o define la tela en su patrón de corte.
+                      {Array.isArray(r.telasAlternativas) && r.telasAlternativas.length > 0 && (
+                        <ul style={{ margin: '4px 0 0', paddingLeft: '18px' }}>
+                          {r.telasAlternativas.map((t, j) => <li key={j}>{t.nombre}</li>)}
+                        </ul>
+                      )}
+                    </div>
+                  )}
+                  {r.status === 'no_manufacturado' && (
+                    <div style={{ color: '#C0392B', fontSize: '12px' }}>
+                      🔴 Es un producto de <b>reventa</b>: no se produce, se repone comprando. Usa <b>Resurtir</b> en su tarjeta.
+                    </div>
+                  )}
+                  {r.status === 'invalido' && (
+                    <div style={{ color: '#C0392B', fontSize: '12px' }}>⚠️ Línea sin producto válido — se ignoró</div>
+                  )}
                   {r.status === 'error' && (
                     <div style={{ color: '#C0392B', fontSize: '12px' }}>⚠️ {r.mensaje}</div>
                   )}
@@ -755,6 +782,20 @@ const CotizacionWizard = ({ onClose, onSuccess, cotizacionEditar = null }) => {
       if (!ok) return;
     }
 
+    // Blindaje anti-línea-sin-variante: si el producto maneja variantes, la línea
+    // DEBE traer una. Sin esto se guardan cotizaciones que después no se pueden
+    // convertir (la venta rechaza la línea y la conversión queda parcial).
+    const sinVariante = itemsValidos.filter(it => {
+      const p = productos.find(pp => pp.id === parseInt(it.producto_id));
+      return p?.tiene_variantes === true && !it.variante_id;
+    });
+    if (sinVariante.length > 0) {
+      const nombres = sinVariante
+        .map(it => productos.find(pp => pp.id === parseInt(it.producto_id))?.linea_nombre || 'Producto')
+        .join(', ');
+      return alert(`Estos productos manejan variantes y falta elegirla: ${nombres}.\n\nSelecciona la variante en cada renglón, o marca el producto como "no maneja variantes" si se vende general.`);
+    }
+
     const totalValido = itemsValidos.reduce((acc, curr) => acc + (curr.cantidad * curr.precio_unitario), 0);
 
     setLoading(true);
@@ -926,26 +967,41 @@ const CotizacionWizard = ({ onClose, onSuccess, cotizacionEditar = null }) => {
                         {productos.map(p => <option key={p.id} value={p.id}>{p.linea_nombre}</option>)}
                       </select>
 
-                      <select 
-                        value={item.variante_id} 
-                        onChange={e => updateItem(idx, 'variante_id', e.target.value)} 
-                        disabled={!item.producto_id} 
-                        style={{ 
-                          width: '100%', 
-                          minWidth: 0, 
-                          boxSizing: 'border-box', 
-                          padding: '6px 10px', 
-                          borderRadius: '6px', 
-                          border: `1px solid ${colors.sand}`,
-                          height: '38px',
-                          fontSize: '13px',
-                          color: colors.espresso,
-                          background: item.producto_id ? 'white' : '#f5f5f5'
-                        }}
-                      >
-                        <option value="">Variante...</option>
-                        {prod?.variantes?.map(v => <option key={v.id} value={v.id}>{[v.material, v.color, v.talla].filter(Boolean).join(' - ') || v.sku}</option>)}
-                      </select>
+                      {/* El producto decide: si maneja variantes, elegir una es OBLIGATORIO
+                          (sin ella la cotización no se puede convertir en venta). Si se
+                          vende general, no hay nada que elegir. */}
+                      {prod?.tiene_variantes === false && item.producto_id ? (
+                        <div style={{
+                          width: '100%', minWidth: 0, boxSizing: 'border-box',
+                          padding: '6px 10px', borderRadius: '6px',
+                          border: `1px dashed ${colors.sand}`, height: '38px',
+                          fontSize: '13px', color: colors.camel, background: '#f5f5f5',
+                          display: 'flex', alignItems: 'center'
+                        }}>
+                          General
+                        </div>
+                      ) : (
+                        <select
+                          value={item.variante_id}
+                          onChange={e => updateItem(idx, 'variante_id', e.target.value)}
+                          disabled={!item.producto_id}
+                          style={{
+                            width: '100%',
+                            minWidth: 0,
+                            boxSizing: 'border-box',
+                            padding: '6px 10px',
+                            borderRadius: '6px',
+                            border: `1px solid ${item.producto_id && !item.variante_id ? '#E74C3C' : colors.sand}`,
+                            height: '38px',
+                            fontSize: '13px',
+                            color: colors.espresso,
+                            background: item.producto_id ? 'white' : '#f5f5f5'
+                          }}
+                        >
+                          <option value="">Variante... *</option>
+                          {prod?.variantes?.filter(v => v.activo !== false).map(v => <option key={v.id} value={v.id}>{[v.material, v.color, v.talla].filter(Boolean).join(' - ') || v.sku}</option>)}
+                        </select>
+                      )}
 
                       <input 
                         type="number" 

@@ -2436,6 +2436,7 @@ const ProductosView = ({ isAdmin }) => {
     minPiezasEnvio: 20,
     precioVenta: 0, // Precio de venta sugerido
     es_manufacturado: false,
+    maneja_variantes: false, // false = stock en productos.stock (venta general)
     origenFinanciero: 'caja', // 'caja' | 'inversion_externa' | 'ajuste'
     metodoPago: 'efectivo'
   });
@@ -2524,9 +2525,10 @@ const ProductosView = ({ isAdmin }) => {
         cantidadAdquirida: productoExistente.campos_dinamicos?.cantidad_adquirida || 0,
         costoUnitario: parseFloat(productoExistente.campos_dinamicos?.costo_unitario) || 0,
         clienteId: productoExistente.campos_dinamicos?.cliente_id || null,
-        es_manufacturado: productoExistente.es_manufacturado !== undefined 
-          ? productoExistente.es_manufacturado 
-          : (categoriaActiva?.slug === 'totebags')
+        es_manufacturado: productoExistente.es_manufacturado !== undefined
+          ? productoExistente.es_manufacturado
+          : (categoriaActiva?.slug === 'totebags'),
+        maneja_variantes: productoExistente.maneja_variantes === true
       });
     } else {
       // Nuevo producto - valores por defecto
@@ -2642,6 +2644,7 @@ const ProductosView = ({ isAdmin }) => {
         categoria_id: categoriaActiva?.id || null,
         subcategoria_id: subcategoriaActiva?.id || null,
         es_manufacturado: formProducto.es_manufacturado,
+        maneja_variantes: formProducto.maneja_variantes === true,
         campos_dinamicos: Object.keys(camposDinamicos).length > 0 ? camposDinamicos : {},
         precio_venta: parseFloat(formProducto.precioVenta) || 0
       };
@@ -3695,6 +3698,28 @@ const ProductosView = ({ isAdmin }) => {
                         style={{ padding: '8px 16px', borderRadius: '20px', border: 'none', cursor: 'pointer', fontSize: '11px', fontWeight: '700', background: !formProducto.es_manufacturado ? colors.terracotta : 'transparent', color: !formProducto.es_manufacturado ? 'white' : colors.camel, transition: 'all 0.3s' }}>REVENTA</button>
                       <button onClick={() => setFormProducto({ ...formProducto, es_manufacturado: true })}
                         style={{ padding: '8px 16px', borderRadius: '20px', border: 'none', cursor: 'pointer', fontSize: '11px', fontWeight: '700', background: formProducto.es_manufacturado ? colors.olive : 'transparent', color: formProducto.es_manufacturado ? 'white' : colors.camel, transition: 'all 0.3s' }}>MANUFACTURA</button>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Dónde vive el inventario. Es la decisión que evita la "variante
+                    fantasma": el sistema no lo adivina de la existencia de variantes,
+                    lo dice este toggle. Ver supabase-maneja-variantes.sql. */}
+                <div style={{ marginBottom: '25px', background: 'rgba(218,159,23,0.03)', padding: '20px', border: `1px solid ${colors.sand}`, borderRadius: '10px' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <div>
+                      <label style={{ ...labelStyle, fontSize: '14px' }}>Manejo de Inventario</label>
+                      <p style={{ margin: '4px 0 0', fontSize: '12px', color: colors.camel }}>
+                        {formProducto.maneja_variantes
+                          ? 'El stock vive en cada variante. Al producir y vender hay que elegir una. Úsalo cuando la talla o el color cambian el costo o el precio.'
+                          : 'El stock vive en el producto. Se vende general, sin elegir variante. Ideal cuando son muchos colores y da igual cuál sale.'}
+                      </p>
+                    </div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '12px', background: 'white', padding: '6px', borderRadius: '30px', border: `1px solid ${colors.sand}`, flexShrink: 0 }}>
+                      <button onClick={() => setFormProducto({ ...formProducto, maneja_variantes: false })}
+                        style={{ padding: '8px 16px', borderRadius: '20px', border: 'none', cursor: 'pointer', fontSize: '11px', fontWeight: '700', background: !formProducto.maneja_variantes ? colors.terracotta : 'transparent', color: !formProducto.maneja_variantes ? 'white' : colors.camel, transition: 'all 0.3s' }}>GENERAL</button>
+                      <button onClick={() => setFormProducto({ ...formProducto, maneja_variantes: true })}
+                        style={{ padding: '8px 16px', borderRadius: '20px', border: 'none', cursor: 'pointer', fontSize: '11px', fontWeight: '700', background: formProducto.maneja_variantes ? colors.olive : 'transparent', color: formProducto.maneja_variantes ? 'white' : colors.camel, transition: 'all 0.3s' }}>POR VARIANTE</button>
                     </div>
                   </div>
                 </div>

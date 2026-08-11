@@ -518,17 +518,27 @@ const ProduccionView = ({ isAdmin }) => {
     );
     setConfigOrden(config || null);
 
+    // Merma SOLO en telas, misma regla que `calcularMaterialesProduccion` y que el
+    // costeo. Este wizard es una copia de esa lógica (pendiente unificar, backlog),
+    // así que el criterio tiene que ser idéntico o lo que planea la cotización y lo
+    // que ves aquí no coinciden. La tela del patrón no lleva factor: su
+    // `total_metros_lineales` ya viene con la merma del trigger.
+    const mermaPct = parseFloat(config?.porcentaje_desperdicio) || 0;
+    const factorMermaTela = 1 + (mermaPct / 100);
+
     let lineas = (res.data || [])
       .filter(r => r.variante_id === null || r.variante_id === vId)
       .map(r => {
         const opcional = r.opcional === true;
+        const categoria = r.material?.categoria || 'otro';
+        const porPieza = (parseFloat(r.cantidad) || 0) * (categoria === 'tela' ? factorMermaTela : 1);
         return {
           material_id: r.material_id,
           nombre: r.material?.nombre || '',
           unidad: r.material?.unidad || '',
-          categoria: r.material?.categoria || 'otro',
-          cantidad_por_pieza: parseFloat(r.cantidad) || 0,
-          cantidad_total: opcional ? 0 : (parseFloat(r.cantidad) || 0) * (parseInt(formOrden.cantidad) || 0),
+          categoria,
+          cantidad_por_pieza: porPieza,
+          cantidad_total: opcional ? 0 : porPieza * (parseInt(formOrden.cantidad) || 0),
           costo_unitario: parseFloat(r.material?.costo_unitario) || 0,
           stock_disponible: parseFloat(r.material?.stock) || 0,
           es_opcional: opcional
@@ -580,17 +590,24 @@ const ProduccionView = ({ isAdmin }) => {
     if (!formOrden.producto_id || !formOrden.cantidad || parseInt(formOrden.cantidad) <= 0) {
       mostrarMsg('error', 'Selecciona producto y cantidad'); return;
     }
-    if (variantesProducto.length === 0) {
-      mostrarMsg('error', 'Este producto no tiene variantes activas — crea una variante antes de producir'); return;
+    // El modo lo manda `maneja_variantes` (expuesto como `tiene_variantes`), no la
+    // existencia de filas en variantes_producto. Un producto que se vende general
+    // se produce contra `productos.stock` — `completarOrdenProduccion` ya soporta
+    // ambos caminos. Ver supabase-maneja-variantes.sql.
+    const prodOrden = productos.find(p => p.id === parseInt(formOrden.producto_id));
+    const porVariante = prodOrden?.tiene_variantes === true;
+
+    if (porVariante && variantesProducto.length === 0) {
+      mostrarMsg('error', 'Este producto maneja variantes pero no tiene ninguna activa — crea una variante antes de producir'); return;
     }
-    if (!formOrden.variante_id) {
+    if (porVariante && !formOrden.variante_id) {
       mostrarMsg('error', 'Selecciona una variante para esta orden'); return;
     }
     setGuardando(true);
     try {
       const ordenData = {
         producto_id: formOrden.producto_id,
-        variante_id: parseInt(formOrden.variante_id),
+        variante_id: porVariante ? parseInt(formOrden.variante_id) : null,
         cantidad: parseInt(formOrden.cantidad),
         estado: 'en_proceso'
       };
@@ -1457,27 +1474,47 @@ const ProduccionView = ({ isAdmin }) => {
                             </div>
                           )}
                         </div>
-                        {formOrden.producto_id && variantesProducto.length === 0 && (
-                          <div style={{ padding: '12px', background: '#fff3cd', border: '1px solid #ffeaa7', borderRadius: '8px', fontSize: '13px', color: '#856404' }}>
-                            ⚠ Este producto no tiene variantes activas. Crea al menos una variante en la pantalla de productos antes de poder producir.
-                          </div>
-                        )}
-                        {variantesProducto.length > 0 && (
-                          <div>
-                            <label style={{ display: 'block', fontSize: '12px', color: colors.camel, marginBottom: '4px' }}>Variante *</label>
-                            <select value={formOrden.variante_id} onChange={e => setFormOrden(p => ({ ...p, variante_id: e.target.value }))} style={{ ...selectBase, padding: '10px 14px' }}>
-                              <option value="" style={optStyle}>-- Seleccionar variante --</option>
-                              {variantesProducto.map(v => <option key={v.id} value={v.id} style={optStyle}>{[v.material, v.color, v.talla].filter(Boolean).join(' - ')} ({v.sku || ''})</option>)}
-                            </select>
-                          </div>
-                        )}
+                        {(() => {
+                          const prodSel = productos.find(p => p.id === parseInt(formOrden.producto_id));
+                          const porVariante = prodSel?.tiene_variantes === true;
+                          if (!formOrden.producto_id) return null;
+
+                          // Producto que se vende general: se produce contra productos.stock,
+                          // no hay nada que elegir.
+                          if (!porVariante) {
+                            return (
+                              <div style={{ padding: '12px', background: '#e8f4ea', border: '1px solid #c3e6cb', borderRadius: '8px', fontSize: '13px', color: '#20603a' }}>
+                                Este producto se maneja <strong>general</strong> (sin variantes): las piezas entran al stock del producto.
+                              </div>
+                            );
+                          }
+                          if (variantesProducto.length === 0) {
+                            return (
+                              <div style={{ padding: '12px', background: '#fff3cd', border: '1px solid #ffeaa7', borderRadius: '8px', fontSize: '13px', color: '#856404' }}>
+                                ⚠ Este producto maneja variantes pero no tiene ninguna activa. Crea al menos una variante en la pantalla de productos antes de poder producir.
+                              </div>
+                            );
+                          }
+                          return (
+                            <div>
+                              <label style={{ display: 'block', fontSize: '12px', color: colors.camel, marginBottom: '4px' }}>Variante *</label>
+                              <select value={formOrden.variante_id} onChange={e => setFormOrden(p => ({ ...p, variante_id: e.target.value }))} style={{ ...selectBase, padding: '10px 14px' }}>
+                                <option value="" style={optStyle}>-- Seleccionar variante --</option>
+                                {variantesProducto.map(v => <option key={v.id} value={v.id} style={optStyle}>{[v.material, v.color, v.talla].filter(Boolean).join(' - ')} ({v.sku || ''})</option>)}
+                              </select>
+                            </div>
+                          );
+                        })()}
                         <div>
                           <label style={{ display: 'block', fontSize: '12px', color: colors.camel, marginBottom: '4px' }}>Cantidad a producir *</label>
                           <input type="number" value={formOrden.cantidad} onChange={e => setFormOrden(p => ({ ...p, cantidad: e.target.value }))} style={{ ...inputBase, padding: '10px 14px' }} />
                         </div>
                         {(() => {
-                          const sinVariantes = formOrden.producto_id && variantesProducto.length === 0;
-                          const variantesPendientes = variantesProducto.length > 0 && !formOrden.variante_id;
+                          const prodSel = productos.find(p => p.id === parseInt(formOrden.producto_id));
+                          const porVariante = prodSel?.tiene_variantes === true;
+                          // Solo bloquea por variante si el producto realmente las maneja.
+                          const sinVariantes = porVariante && formOrden.producto_id && variantesProducto.length === 0;
+                          const variantesPendientes = porVariante && !formOrden.variante_id;
                           const desactivado = !formOrden.producto_id || !formOrden.cantidad || sinVariantes || variantesPendientes;
                           return (
                             <div style={{ display: 'flex', gap: '10px', justifyContent: 'flex-end' }}>
