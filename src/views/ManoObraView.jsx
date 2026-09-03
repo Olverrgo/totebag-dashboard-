@@ -19,13 +19,34 @@ import {
   getJornadaActiva,
   getJornadas,
   getCostoPorProceso,
-  getMaquilaPorProducto
+  getMaquilaPorProducto,
+  corregirJornada,
+  verificarPinSupervisor
 } from '../supabaseClient';
 import { colors } from '../utils/colors';
 import { formatearFechaCorta } from '../utils/formatearFecha';
 import { formatearMoneda } from '../utils/formatearMoneda';
 
-// eslint-disable-next-line no-unused-vars
+// CDMX no observa horario de verano desde 2022, así que el offset es fijo -06:00.
+// Se fija explícito en vez de confiar en la zona del navegador: las jornadas son
+// hechos del taller en Puebla, no del equipo desde el que se capturan.
+const TZ_CDMX = 'America/Mexico_City';
+const OFFSET_CDMX = '-06:00';
+
+// Parte un timestamptz en la fecha y hora de PARED en CDMX, para los inputs.
+const partesCdmx = (iso) => {
+  if (!iso) return { fecha: '', hora: '' };
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return { fecha: '', hora: '' };
+  return {
+    fecha: new Intl.DateTimeFormat('en-CA', { timeZone: TZ_CDMX, year: 'numeric', month: '2-digit', day: '2-digit' }).format(d),
+    hora: new Intl.DateTimeFormat('en-GB', { timeZone: TZ_CDMX, hour: '2-digit', minute: '2-digit', hour12: false }).format(d),
+  };
+};
+
+// Reensambla fecha + hora de CDMX en un instante absoluto.
+const isoCdmx = (fecha, hora) => (fecha && hora) ? `${fecha}T${hora}:00${OFFSET_CDMX}` : null;
+
 const ManoObraView = ({ isAdmin }) => {
   const [activeSubTab, setActiveSubTab] = useState('resumen');
   const [loading, setLoading] = useState(true);
@@ -48,6 +69,13 @@ const ManoObraView = ({ isAdmin }) => {
   
   // Modal Pausa
   const [showModalPausa, setShowModalPausa] = useState(false);
+
+  // Corrección manual de jornadas (solo admin, con PIN como segundo paso)
+  const [jornadaCorregir, setJornadaCorregir] = useState(null);
+  const [pasoCorreccion, setPasoCorreccion] = useState(1);
+  const [formCorreccion, setFormCorreccion] = useState({ fecha: '', horaInicio: '', fechaFin: '', horaFin: '', motivo: '' });
+  const [pinCorreccion, setPinCorreccion] = useState('');
+  const [guardandoCorreccion, setGuardandoCorreccion] = useState(false);
   const [formPausa, setFormPausa] = useState({
     tipo: 'comida',
     justificacion: ''
@@ -285,6 +313,77 @@ const ManoObraView = ({ isAdmin }) => {
     } else {
       mostrarAlerta('error', 'Error al finalizar jornada: ' + res.error);
     }
+  };
+
+  // ── Corrección manual de jornadas (admin + PIN) ──
+  // El reloj sella la salida con la hora en que se presiona Finalizar. Si se
+  // olvidó marcarla, queda mal y antes no había manera de arreglarlo.
+  const abrirCorreccion = (j) => {
+    const ini = partesCdmx(j.inicio);
+    const fin = j.fin ? partesCdmx(j.fin) : { fecha: ini.fecha, hora: '' };
+    setJornadaCorregir(j);
+    setFormCorreccion({
+      fecha: ini.fecha, horaInicio: ini.hora,
+      fechaFin: fin.fecha, horaFin: fin.hora,
+      motivo: '',
+    });
+    setPinCorreccion('');
+    setPasoCorreccion(1);
+  };
+
+  const cerrarCorreccion = () => {
+    setJornadaCorregir(null);
+    setPasoCorreccion(1);
+    setPinCorreccion('');
+  };
+
+  // Vista previa de lo que quedaría, para no autorizar a ciegas.
+  const previewCorreccion = () => {
+    if (!jornadaCorregir) return null;
+    const iso = isoCdmx(formCorreccion.fecha, formCorreccion.horaInicio);
+    if (!iso) return { error: 'Falta la hora de entrada' };
+    const tIni = new Date(iso);
+    const isoFin = isoCdmx(formCorreccion.fechaFin, formCorreccion.horaFin);
+    if (!isoFin) return { abierta: true };
+    const tFin = new Date(isoFin);
+    if (tFin <= tIni) return { error: 'La salida debe ser posterior a la entrada' };
+    const horasPausa = parseFloat(jornadaCorregir.horas_pausa) || 0;
+    const horas = (tFin - tIni) / 3600000 - horasPausa;
+    const colab = colaboradores.find(c => c.id === jornadaCorregir.colaborador_id);
+    const tarifa = parseFloat(colab?.tarifa_hora) || 0;
+    return { horas, tarifa, costo: horas * tarifa, horasPausa };
+  };
+
+  const handleCorregirJornada = async () => {
+    if (!jornadaCorregir) return;
+    if (!pinCorreccion.trim()) {
+      mostrarAlerta('error', 'Ingresa el PIN de supervisor para autorizar la corrección.');
+      return;
+    }
+    setGuardandoCorreccion(true);
+    // Segundo factor: el PIN se valida en el servidor (el hash nunca sale de la BD).
+    const { ok, error: errPin } = await verificarPinSupervisor(pinCorreccion.trim());
+    if (errPin || !ok) {
+      setGuardandoCorreccion(false);
+      mostrarAlerta('error', errPin
+        ? 'Error validando PIN: ' + (errPin.message || errPin)
+        : 'PIN de supervisor incorrecto.');
+      return;
+    }
+    const res = await corregirJornada(jornadaCorregir.id, {
+      inicio: isoCdmx(formCorreccion.fecha, formCorreccion.horaInicio),
+      fin: isoCdmx(formCorreccion.fechaFin, formCorreccion.horaFin),
+      motivo: formCorreccion.motivo,
+    });
+    setGuardandoCorreccion(false);
+    if (res.error) {
+      mostrarAlerta('error', 'No se pudo corregir: ' + (res.error.message || res.error));
+      return;
+    }
+    mostrarAlerta('success', 'Jornada corregida. Queda el motivo en la bitácora de la jornada.');
+    cerrarCorreccion();
+    fetchJornadaColaborador(colaboradorChecadorId);
+    fetchResumen();
   };
 
   // Cargar variantes cuando se selecciona un producto en el registro manual
@@ -773,12 +872,15 @@ const ManoObraView = ({ isAdmin }) => {
                         <th style={{ padding: '10px', color: colors.espresso, fontWeight: '600', textAlign: 'right' }}>Pausas</th>
                         <th style={{ padding: '10px', color: colors.espresso, fontWeight: '600', textAlign: 'right' }}>Hrs Netas</th>
                         <th style={{ padding: '10px', color: colors.espresso, fontWeight: '600' }}>Estado</th>
+                        {isAdmin && (
+                          <th style={{ padding: '10px', color: colors.espresso, fontWeight: '600', textAlign: 'center' }}>Corregir</th>
+                        )}
                       </tr>
                     </thead>
                     <tbody>
                       {jornadasColaborador.length === 0 ? (
                         <tr>
-                          <td colSpan="6" style={{ padding: '20px', textAlign: 'center', color: colors.camel }}>
+                          <td colSpan={isAdmin ? 7 : 6} style={{ padding: '20px', textAlign: 'center', color: colors.camel }}>
                             {colaboradorChecadorId ? 'Sin jornadas registradas aún.' : 'Elige un colaborador a la izquierda.'}
                           </td>
                         </tr>
@@ -804,7 +906,24 @@ const ManoObraView = ({ isAdmin }) => {
                               }}>
                                 {j.estado.toUpperCase()}
                               </span>
+                              {/* Una jornada de más de 12 h casi siempre es una salida sin marcar. */}
+                              {(parseFloat(j.horas_netas) || 0) > 12 && (
+                                <span title="Jornada sospechosamente larga: probablemente no se marcó la salida"
+                                  style={{ marginLeft: '6px', color: colors.terracotta, fontWeight: 'bold' }}>⚠️</span>
+                              )}
                             </td>
+                            {isAdmin && (
+                              <td style={{ padding: '10px', textAlign: 'center' }}>
+                                <button
+                                  onClick={() => abrirCorreccion(j)}
+                                  title="Corregir entrada/salida (requiere PIN de supervisor)"
+                                  style={{
+                                    background: 'none', border: `1px solid ${colors.sand}`, borderRadius: '6px',
+                                    cursor: 'pointer', fontSize: '13px', padding: '3px 8px', lineHeight: 1.4,
+                                  }}
+                                >✏️</button>
+                              </td>
+                            )}
                           </tr>
                         ))
                       )}
@@ -1510,6 +1629,142 @@ const ManoObraView = ({ isAdmin }) => {
       )}
 
       {/* MODAL: TOMAR PAUSA */}
+      {/* MODAL: corrección manual de jornada — 2 pasos, el 2º pide PIN */}
+      {jornadaCorregir && isAdmin && (() => {
+        const prev = previewCorreccion();
+        const puedeSeguir = prev && !prev.error && String(formCorreccion.motivo).trim().length > 0;
+        const colab = colaboradores.find(c => c.id === jornadaCorregir.colaborador_id);
+        const origen = {
+          ini: partesCdmx(jornadaCorregir.inicio),
+          fin: jornadaCorregir.fin ? partesCdmx(jornadaCorregir.fin) : null,
+        };
+        return (
+          <div style={{
+            position: 'fixed', top: 0, left: 0, right: 0, bottom: 0,
+            background: 'rgba(0,0,0,0.5)', display: 'flex', justifyContent: 'center',
+            alignItems: 'center', zIndex: 1000, padding: '15px'
+          }}>
+            <div style={{ background: 'white', borderRadius: '12px', width: '100%', maxWidth: '520px', boxShadow: '0 10px 25px rgba(0,0,0,0.15)', overflow: 'hidden' }}>
+              <div style={{ background: pasoCorreccion === 1 ? colors.olive : colors.terracotta, color: '#fff', padding: '15px 20px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <h3 style={{ margin: 0, fontSize: '17px', fontWeight: '600' }}>
+                  {pasoCorreccion === 1 ? '✏️ Corregir jornada' : '🔐 Autorizar corrección'}
+                </h3>
+                <button onClick={cerrarCorreccion} style={{ background: 'none', border: 'none', color: '#fff', fontSize: '20px', cursor: 'pointer' }}>✕</button>
+              </div>
+
+              <div style={{ padding: '20px' }}>
+                <div style={{ fontSize: '12px', color: colors.camel, marginBottom: '16px', paddingBottom: '12px', borderBottom: `1px solid ${colors.cream}` }}>
+                  <strong style={{ color: colors.espresso, fontSize: '14px' }}>{colab?.nombre || 'Colaborador'}</strong>
+                  {' · '}Registro actual: {origen.ini.fecha} {origen.ini.hora}
+                  {origen.fin ? ` → ${origen.fin.fecha} ${origen.fin.hora}` : ' → sin salida'}
+                  {' · '}{jornadaCorregir.horas_netas ? `${Number(jornadaCorregir.horas_netas).toFixed(2)} hrs` : '—'}
+                </div>
+
+                {pasoCorreccion === 1 ? (
+                  <>
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px', marginBottom: '14px' }}>
+                      <div>
+                        <label style={{ display: 'block', fontSize: '12px', color: colors.espresso, marginBottom: '5px', fontWeight: '600' }}>Fecha de entrada *</label>
+                        <input type="date" value={formCorreccion.fecha}
+                          onChange={e => setFormCorreccion(p => ({ ...p, fecha: e.target.value }))}
+                          style={{ width: '100%', padding: '9px 12px', border: `1px solid ${colors.sand}`, borderRadius: '8px', fontSize: '14px', outline: 'none' }} />
+                      </div>
+                      <div>
+                        <label style={{ display: 'block', fontSize: '12px', color: colors.espresso, marginBottom: '5px', fontWeight: '600' }}>Hora de entrada *</label>
+                        <input type="time" value={formCorreccion.horaInicio}
+                          onChange={e => setFormCorreccion(p => ({ ...p, horaInicio: e.target.value }))}
+                          style={{ width: '100%', padding: '9px 12px', border: `1px solid ${colors.sand}`, borderRadius: '8px', fontSize: '14px', outline: 'none' }} />
+                      </div>
+                      <div>
+                        <label style={{ display: 'block', fontSize: '12px', color: colors.espresso, marginBottom: '5px', fontWeight: '600' }}>Fecha de salida</label>
+                        <input type="date" value={formCorreccion.fechaFin}
+                          onChange={e => setFormCorreccion(p => ({ ...p, fechaFin: e.target.value }))}
+                          style={{ width: '100%', padding: '9px 12px', border: `1px solid ${colors.sand}`, borderRadius: '8px', fontSize: '14px', outline: 'none' }} />
+                      </div>
+                      <div>
+                        <label style={{ display: 'block', fontSize: '12px', color: colors.espresso, marginBottom: '5px', fontWeight: '600' }}>Hora de salida</label>
+                        <input type="time" value={formCorreccion.horaFin}
+                          onChange={e => setFormCorreccion(p => ({ ...p, horaFin: e.target.value }))}
+                          style={{ width: '100%', padding: '9px 12px', border: `1px solid ${colors.sand}`, borderRadius: '8px', fontSize: '14px', outline: 'none' }} />
+                      </div>
+                    </div>
+                    <div style={{ fontSize: '11px', color: colors.camel, marginTop: '-6px', marginBottom: '14px' }}>
+                      Deja la salida vacía para dejar la jornada abierta (el reloj sigue corriendo). Horario de Puebla (CDMX).
+                    </div>
+
+                    <div style={{ marginBottom: '14px' }}>
+                      <label style={{ display: 'block', fontSize: '12px', color: colors.espresso, marginBottom: '5px', fontWeight: '600' }}>Motivo de la corrección *</label>
+                      <textarea value={formCorreccion.motivo}
+                        onChange={e => setFormCorreccion(p => ({ ...p, motivo: e.target.value }))}
+                        placeholder="Ej: se olvidó marcar la salida; salió a las 17:30"
+                        style={{ width: '100%', padding: '8px 12px', border: `1px solid ${colors.sand}`, borderRadius: '6px', fontSize: '14px', outline: 'none', height: '58px', resize: 'none', fontFamily: 'inherit' }} />
+                    </div>
+
+                    <div style={{ background: colors.cream, borderRadius: '8px', padding: '12px 14px', fontSize: '13px' }}>
+                      {prev?.error ? (
+                        <span style={{ color: colors.terracotta, fontWeight: '600' }}>⚠️ {prev.error}</span>
+                      ) : prev?.abierta ? (
+                        <span style={{ color: colors.espresso }}>Quedará <strong>abierta</strong>, corriendo desde la entrada indicada.</span>
+                      ) : (
+                        <span style={{ color: colors.espresso }}>
+                          Quedará en <strong>{prev.horas.toFixed(2)} hrs netas</strong>
+                          {prev.horasPausa > 0 && ` (ya descontadas ${prev.horasPausa.toFixed(2)} h de pausas)`}
+                          {prev.tarifa > 0 && <> = <strong>${prev.costo.toFixed(2)}</strong> a ${prev.tarifa}/h</>}
+                        </span>
+                      )}
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div style={{ background: colors.cream, borderRadius: '8px', padding: '12px 14px', fontSize: '13px', marginBottom: '16px', color: colors.espresso }}>
+                      <div style={{ marginBottom: '6px' }}>
+                        <strong>Quedará así:</strong> {formCorreccion.fecha} {formCorreccion.horaInicio}
+                        {formCorreccion.horaFin ? ` → ${formCorreccion.fechaFin} ${formCorreccion.horaFin}` : ' → abierta'}
+                      </div>
+                      {prev && !prev.error && !prev.abierta && (
+                        <div>{prev.horas.toFixed(2)} hrs netas{prev.tarifa > 0 && ` = $${prev.costo.toFixed(2)}`}</div>
+                      )}
+                      <div style={{ marginTop: '6px', fontSize: '12px', color: colors.camel }}>Motivo: {formCorreccion.motivo}</div>
+                    </div>
+
+                    <label style={{ display: 'block', fontSize: '12px', color: colors.espresso, marginBottom: '5px', fontWeight: '600' }}>PIN de supervisor *</label>
+                    <input type="password" value={pinCorreccion} autoFocus
+                      onChange={e => setPinCorreccion(e.target.value)}
+                      onKeyDown={e => { if (e.key === 'Enter' && !guardandoCorreccion) handleCorregirJornada(); }}
+                      placeholder="••••"
+                      style={{ width: '100%', padding: '10px 14px', border: `1px solid ${colors.sand}`, borderRadius: '8px', fontSize: '16px', outline: 'none', letterSpacing: '3px' }} />
+                    <div style={{ fontSize: '11px', color: colors.camel, marginTop: '6px' }}>
+                      Se valida en el servidor. La corrección queda firmada con el motivo en la bitácora de la jornada.
+                    </div>
+                  </>
+                )}
+
+                <div style={{ display: 'flex', gap: '10px', justifyContent: 'flex-end', marginTop: '20px' }}>
+                  <button type="button"
+                    onClick={() => (pasoCorreccion === 1 ? cerrarCorreccion() : setPasoCorreccion(1))}
+                    style={{ padding: '10px 20px', background: colors.sand, border: 'none', borderRadius: '6px', cursor: 'pointer', fontWeight: '500' }}>
+                    {pasoCorreccion === 1 ? 'Cancelar' : '← Regresar'}
+                  </button>
+                  {pasoCorreccion === 1 ? (
+                    <button type="button" disabled={!puedeSeguir}
+                      onClick={() => setPasoCorreccion(2)}
+                      style={{ padding: '10px 20px', background: puedeSeguir ? colors.olive : colors.sand, color: puedeSeguir ? '#fff' : colors.camel, border: 'none', borderRadius: '6px', cursor: puedeSeguir ? 'pointer' : 'not-allowed', fontWeight: '600' }}>
+                      Continuar →
+                    </button>
+                  ) : (
+                    <button type="button" disabled={guardandoCorreccion || !pinCorreccion.trim()}
+                      onClick={handleCorregirJornada}
+                      style={{ padding: '10px 20px', background: guardandoCorreccion || !pinCorreccion.trim() ? colors.sand : colors.terracotta, color: guardandoCorreccion || !pinCorreccion.trim() ? colors.camel : '#fff', border: 'none', borderRadius: '6px', cursor: guardandoCorreccion || !pinCorreccion.trim() ? 'not-allowed' : 'pointer', fontWeight: '600' }}>
+                      {guardandoCorreccion ? 'Autorizando...' : 'Autorizar corrección'}
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
       {showModalPausa && (
         <div style={{
           position: 'fixed',

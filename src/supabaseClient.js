@@ -4680,6 +4680,79 @@ export const cerrarJornada = async (jornadaId) => {
   return { data, error: handleRLSError(error) };
 };
 
+// Corrección MANUAL de los tiempos de una jornada (admin + PIN de supervisor).
+// `cerrar_jornada` sella `fin = now()`, así que si se olvidó marcar la salida la
+// hora queda con la del momento en que alguien se acordó de picarle —y no había
+// forma de arreglarla desde la app (auditoría 3-sep-2026: 18 jornadas cruzando
+// días, ~522 h fantasma). Esto la deja editable.
+// El rastro se guarda en `notas`: no hay tabla de auditoría y sin acceso a DDL
+// no se puede crear todavía.
+export const corregirJornada = async (jornadaId, { inicio, fin = null, motivo = '' } = {}) => {
+  if (!supabase) return { data: null, error: 'Supabase no configurado' };
+  if (!jornadaId) return { data: null, error: { message: 'Falta la jornada a corregir' } };
+  if (!inicio) return { data: null, error: { message: 'La hora de entrada es obligatoria' } };
+  if (!String(motivo).trim()) return { data: null, error: { message: 'Escribe el motivo de la corrección' } };
+
+  const tIni = new Date(inicio);
+  const tFin = fin ? new Date(fin) : null;
+  if (isNaN(tIni.getTime())) return { data: null, error: { message: 'La hora de entrada no es válida' } };
+  if (tFin && isNaN(tFin.getTime())) return { data: null, error: { message: 'La hora de salida no es válida' } };
+  if (tFin && tFin <= tIni) return { data: null, error: { message: 'La salida debe ser posterior a la entrada' } };
+
+  const ahora = new Date();
+  if (tIni > ahora) return { data: null, error: { message: 'La entrada no puede estar en el futuro' } };
+  if (tFin && tFin > ahora) return { data: null, error: { message: 'La salida no puede estar en el futuro' } };
+
+  // Traemos la jornada real para respetar su estado y ver sus pausas.
+  const { data: actual, error: errGet } = await supabase
+    .from('jornadas')
+    .select('*, jornada_pausas (*)')
+    .eq('id', jornadaId)
+    .single();
+  if (errGet) return { data: null, error: handleRLSError(errGet) };
+
+  // `v_jornadas` resta las pausas del bruto sin acotarlas a la ventana: si una
+  // pausa queda fuera del horario nuevo, las horas netas salen mal (o negativas).
+  const pausas = actual.jornada_pausas || [];
+  const fuera = pausas.filter(p => {
+    const pIni = new Date(p.inicio);
+    const pFin = p.fin ? new Date(p.fin) : (tFin || ahora);
+    return pIni < tIni || (tFin && pFin > tFin);
+  });
+  if (fuera.length > 0) {
+    return {
+      data: null,
+      error: { message: `La jornada tiene ${fuera.length} pausa(s) fuera del horario nuevo. Ajusta las pausas antes de corregir.` }
+    };
+  }
+
+  // `fecha` sigue al día de la ENTRADA en hora de CDMX, igual que el default de la
+  // tabla. Si no, una corrección que cruza medianoche caería en el día equivocado
+  // (el mismo desfase UTC-6 que ya mordió en otras vistas).
+  const fechaCdmx = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Mexico_City', year: 'numeric', month: '2-digit', day: '2-digit'
+  }).format(tIni);
+
+  const sello = `[corregida ${ahora.toISOString().slice(0, 16).replace('T', ' ')} UTC] ${String(motivo).trim()}`;
+  const notas = actual.notas ? `${actual.notas}\n${sello}` : sello;
+
+  const { data, error } = await supabase
+    .from('jornadas')
+    .update({
+      inicio: tIni.toISOString(),
+      fin: tFin ? tFin.toISOString() : null,
+      fecha: fechaCdmx,
+      // Con salida queda cerrada. Sin salida sigue abierta, respetando la pausa.
+      estado: tFin ? 'cerrada' : (actual.estado === 'pausada' ? 'pausada' : 'activa'),
+      notas,
+    })
+    .eq('id', jornadaId)
+    .select()
+    .single();
+
+  return { data, error: handleRLSError(error) };
+};
+
 // Jornada abierta (activa o pausada) de un colaborador, con sus pausas.
 export const getJornadaActiva = async (colaboradorId) => {
   if (!supabase) return { data: null, error: 'Supabase no configurado' };
