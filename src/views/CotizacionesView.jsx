@@ -82,22 +82,16 @@ const CotizacionesView = ({ isAdmin }) => {
   const ejecutarConversion = async (c, opciones) => {
     setConvertirCot(null);
     setConvirtiendo(c.id);
-    const { folio, okCount, total, faltantes, error } = await convertirCotizacionEnVenta(c, opciones);
+    const { folio, existente, total, faltantes, error } = await convertirCotizacionEnVenta(c, opciones);
     setConvirtiendo(null);
 
-    if (folio && total && okCount === total) {
-      // Éxito completo: las N líneas entraron y la cotización quedó sellada.
-      alert(`✅ Venta ${folio} generada (${okCount} de ${total} línea(s)).`);
+    if (folio) {
+      alert(existente ? `La cotización ya está registrada con el folio ${folio}.` : `✅ Venta ${folio} generada (${total} líneas).`);
       fetchData();
     } else if (faltantes && faltantes.length > 0) {
       // Faltó stock terminado → ofrecer producir lo que falta (no recargamos aún;
       // la cotización sigue 'aceptada' y reconvertible cuando haya stock).
       setFaltantesCot({ cotizacion: c, faltantes });
-    } else if (folio && okCount > 0) {
-      // Parcial: NO se selló (todo-o-nada). Quedó como venta suelta; la cotización
-      // sigue convertible. Avisar para que se revise/limpie.
-      alert(`⚠️ Conversión PARCIAL: solo ${okCount} de ${total} línea(s) entraron, así que la cotización NO se marcó como vendida.\n\n${error?.message || ''}\n\nRevisa la venta ${folio} y vuelve a intentar cuando haya stock completo.`);
-      fetchData();
     } else {
       // Falla total (error sin faltantes). error.message ya trae el detalle.
       alert(error?.message || 'No se pudo convertir (error desconocido)');

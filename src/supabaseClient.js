@@ -4382,137 +4382,18 @@ export const actualizarTierPrecio = async (id, updates) => {
   return { data, error: handleRLSError(error) };
 };
 
-// Convierte una cotización ACEPTADA en una venta real (reusa registrarVentaMultiple).
-// - El tipo de operación lo define el slug del tier: 'consignacion' → consignación,
-//   cualquier otro → venta directa.
-// - Si la cotización no tiene cliente_id (cliente nuevo escrito a mano), se da de alta
-//   el cliente con su nombre y se usa ese id (registrarVentaMultiple exige cliente_id).
-// - Guard anti-doble-conversión: si ya tiene venta_folio, no se vuelve a convertir.
-// - Al terminar, sella la cotización con venta_folio + convertida_at para trazabilidad.
-//   `cotizacion` es la fila tal cual la entrega getCotizaciones (incluye tiers_precio).
+// La BD bloquea la cotización y registra inventario, venta, caja y folio juntos.
 export const convertirCotizacionEnVenta = async (cotizacion, opciones = {}) => {
-  if (!supabase) return { data: null, error: 'Supabase no configurado' };
-  if (!cotizacion?.id) return { data: null, error: { message: 'Cotización inválida' } };
-  if (cotizacion.estado !== 'aceptada') {
-    return { data: null, error: { message: 'Solo se pueden convertir cotizaciones en estado "aceptada"' } };
-  }
-  if (cotizacion.venta_folio) {
-    return { data: null, error: { message: `Esta cotización ya se convirtió en la venta ${cotizacion.venta_folio}` } };
-  }
+  if (!supabase) return { error: { message: 'Supabase no configurado' } };
+  if (!cotizacion?.id) return { error: { message: 'Cotización inválida' } };
 
-  // Líneas frescas desde la BD (no confiamos en lo que tenga la UI en memoria).
-  const { data: detalle, error: errDet } = await getCotizacionDetalle(cotizacion.id);
-  if (errDet) return { data: null, error: errDet };
-  if (!detalle || detalle.length === 0) {
-    return { data: null, error: { message: 'La cotización no tiene productos' } };
-  }
-
-  // Pre-chequeo TODO-O-NADA. La cotización es un compromiso con el cliente: no la
-  // convertimos a medias. Sumamos la demanda por (producto, variante) — una misma
-  // variante puede ir en 2 líneas — y la comparamos contra el stock de taller. Si
-  // algo falta, NO creamos ninguna venta, NO damos de alta cliente y NO sellamos:
-  // devolvemos `faltantes` para decidir (¿hay stock? ¿se genera orden de producción?).
-  //
-  // El pre-chequeo resuelve cada línea al modo REAL del producto con la MISMA
-  // regla que usa `registrarVentaMultiple` (`maneja_variantes`). Antes no lo
-  // hacía: leía stock a nivel producto para líneas sin variante y las dejaba
-  // pasar, pero la venta las rechazaba adentro por "tiene variantes" → se creaba
-  // la venta y quedaba PARCIAL. Las dos validaciones tienen que decir lo mismo,
-  // o el todo-o-nada no es tal.
-  const demanda = new Map();
-  const noResolubles = [];
-  for (const d of detalle) {
-    if (d.producto_id == null) continue; // blindaje: ignorar línea fantasma
-    const nombre = d.descripcion || d.productos?.linea_nombre || 'Producto';
-    const varianteIdCrudo = (d.variante_id === '' || d.variante_id == null) ? null : parseInt(d.variante_id);
-    const modo = await resolverLineaVariante(d.producto_id, varianteIdCrudo, nombre);
-    if (modo.error) { noResolubles.push(modo.error.message); continue; }
-
-    const key = `${d.producto_id}::${modo.varianteId ?? ''}`;
-    const prev = demanda.get(key) || {
-      producto_id: d.producto_id, variante_id: modo.varianteId,
-      nombre, cantidad: 0
-    };
-    prev.cantidad += parseInt(d.cantidad) || 0;
-    demanda.set(key, prev);
-  }
-
-  // Líneas que la venta rechazaría: abortamos ANTES de crear nada.
-  if (noResolubles.length > 0) {
-    return {
-      data: null, folio: null, okCount: 0, total: detalle.length, faltantes: [],
-      error: { message: `No se puede convertir: ${noResolubles.length} línea(s) necesitan variante.\n\n${noResolubles.map(m => '• ' + m).join('\n')}\n\nEdita la cotización y elige la variante, o marca el producto como "no maneja variantes" si se vende general.` }
-    };
-  }
-
-  const faltantes = [];
-  for (const d of demanda.values()) {
-    const disponible = await getStockTallerLinea(d.producto_id, d.variante_id);
-    if (d.cantidad > disponible) {
-      faltantes.push({ ...d, disponible, faltan: d.cantidad - disponible });
-    }
-  }
-  if (faltantes.length > 0) {
-    const lista = faltantes
-      .map(f => `• ${f.nombre}: pedido ${f.cantidad}, en taller ${f.disponible} (faltan ${f.faltan})`)
-      .join('\n');
-    return {
-      data: null, folio: null, okCount: 0, faltantes,
-      error: { message: `No se puede convertir: falta stock en taller para ${faltantes.length} producto(s).\n\n${lista}\n\nProduce o repón estas piezas y vuelve a intentar.` }
-    };
-  }
-
-  // Resolver cliente_id (registrarVentaMultiple lo exige).
-  let clienteId = cotizacion.cliente_id || null;
-  let clienteNombre = cotizacion.clientes?.nombre || cotizacion.cliente_nombre || 'Cliente';
-  if (!clienteId) {
-    const { data: nuevoCli, error: errCli } = await createCliente({ nombre: clienteNombre, activo: true });
-    if (errCli) return { data: null, error: { message: 'No se pudo dar de alta el cliente nuevo: ' + (errCli.message || errCli) } };
-    clienteId = nuevoCli?.id || null;
-  }
-  if (!clienteId) return { data: null, error: { message: 'No se pudo resolver el cliente de la cotización' } };
-
-  // Tipo de operación: lo ELIGE el usuario al convertir (opciones.tipo_operacion).
-  // El slug del tier es solo respaldo. El tier es CANAL DE PRECIO, no tipo de pago:
-  // 'mayoreo' puede venderse pagado O a consignación, así que NO se asume del slug
-  // (ese supuesto registró BSIN-2026-06-016 como directa/pagada por error).
-  const tipoOperacion = opciones.tipo_operacion
-    || (cotizacion.tiers_precio?.slug === 'consignacion' ? 'consignacion' : 'directa');
-  const esConsignacion = tipoOperacion === 'consignacion';
-
-  const header = {
-    cliente_id: clienteId,
-    cliente_nombre: clienteNombre,
-    tipo_operacion: esConsignacion ? 'consignacion' : 'directa',
-    estado_pago: esConsignacion ? 'pendiente' : (opciones.estado_pago || 'pagado'),
-    metodo_pago: opciones.metodo_pago || 'efectivo',
-    notas: `Generada de cotización ${cotizacion.folio}`
-  };
-
-  const lineas = detalle.map(d => ({
-    producto_id: d.producto_id,
-    variante_id: d.variante_id,
-    cantidad: d.cantidad,
-    precio_unitario: d.precio_unitario,
-    costo_unitario: d.costo_snapshot,
-    producto_nombre: d.descripcion || d.productos?.linea_nombre || 'Producto'
-  }));
-
-  const res = await registrarVentaMultiple(header, lineas);
-  const okCount = Array.isArray(res.data) ? res.data.filter(r => r.ok).length : 0;
-
-  // Sellar SOLO si TODAS las líneas entraron (todo-o-nada). El pre-chequeo de stock
-  // de arriba ya debería garantizarlo; esto es red de seguridad ante un fallo de otra
-  // causa (p. ej. carrera de stock). Si quedó parcial, NO sellamos: la cotización
-  // sigue 'aceptada' y reconvertible, evitando marcarla "completa" en falso.
-  if (res.folio && okCount === lineas.length) {
-    await updateCotizacion(cotizacion.id, {
-      venta_folio: res.folio,
-      convertida_at: new Date().toISOString()
-    });
-  }
-
-  return { data: res.data, folio: res.folio, okCount, total: lineas.length, error: res.error };
+  const { data, error } = await supabase.rpc('convertir_cotizacion_en_venta', {
+    p_cotizacion_id: cotizacion.id,
+    p_tipo_operacion: opciones.tipo_operacion || null,
+    p_estado_pago: opciones.estado_pago || 'pagado',
+    p_metodo_pago: opciones.metodo_pago || 'efectivo'
+  });
+  return error ? { error: handleRLSError(error) } : data;
 };
 
 // ============================================================================
