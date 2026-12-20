@@ -9,8 +9,7 @@ import {
   registrarAjusteMaterial,
   deleteMaterial,
   getProductos,
-  updateProducto,
-  updateVariante,
+  recalcularCostosDesdePatron,
   getVariantes,
   getRecetasProducto,
   upsertRecetaLinea,
@@ -320,24 +319,19 @@ const ProduccionView = ({ isAdmin }) => {
         mostrarMsg('ok', 'Patrón de corte y costos guardados');
         setConfigCorteActual(result.data);
 
-        // Recalcular y persistir el costo_unitario de la variante/producto desde el
-        // patrón recién guardado + insumos de la receta (misma lógica que
-        // calcularVariante en supabaseClient). Antes esto NO se hacía y el costo
-        // quedaba viejo al crear/editar recetas.
-        const cfg = result.data || {};
-        const factorMerma = 1 + (parseFloat(cfg.porcentaje_desperdicio) || 0) / 100;
-        const costoServicios = (parseFloat(cfg.costo_confeccion) || 0) + (parseFloat(cfg.costo_empaque) || 0);
-        const costoTela = parseFloat(cfg.costo_material) || 0; // tela principal (metros × precio), ya con merma vía trigger
-        const costoInsumos = (recetaLineas || [])
-          .filter(r => r.activo && !r.opcional
-            && (r.variante_id === null || r.variante_id === vId)
-            && r.material_id !== cfg.material_id) // excluye la tela primaria (viene del patrón)
-          .reduce((acc, r) => acc + (parseFloat(r.cantidad) || 0) * factorMerma * (parseFloat(r.material?.costo_unitario) || 0), 0);
-        const costoVariante = Math.round((costoTela + costoServicios + costoInsumos) * 100) / 100;
-        if (vId) {
-          await updateVariante(vId, { costo_unitario: costoVariante });
-        } else {
-          await updateProducto(pId, { costo_unitario: costoVariante });
+        // Recalcular y persistir el costo_unitario desde el patrón recién guardado
+        // + la receta. La fórmula vive en el backend (`recalcularCostosDesdePatron`)
+        // y es la misma de `calcularVariante`, para no tener otra copia que
+        // diverja: la que estaba aquí aplicaba merma a TODOS los insumos, no solo
+        // a las telas, y cobraba de más los consumibles.
+        // Con el patrón BASE también baja el costo a las variantes que lo heredan;
+        // antes solo se escribía en el producto y las variantes se quedaban con el
+        // costo viejo (las Individual del edredón p38 llevaban meses en $50).
+        const recalc = await recalcularCostosDesdePatron(pId, vId || null);
+        if (recalc.error) {
+          mostrarMsg('error', 'Patrón guardado, pero no se pudo recalcular el costo: ' + (recalc.error.message || recalc.error));
+        } else if (!vId && recalc.data?.variantes?.length > 0) {
+          mostrarMsg('ok', `Patrón guardado. Costo actualizado en el producto y en ${recalc.data.variantes.length} variante(s) que heredan este patrón.`);
         }
 
         // Recargar catálogo local

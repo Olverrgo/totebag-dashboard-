@@ -506,7 +506,8 @@ export const getProductos = async (categoriaId = null, subcategoriaId = null) =>
       recetas:recetas(id, variante_id, material_id, cantidad, opcional, activo,
         material:materiales(id, nombre, unidad, costo_unitario, categoria)),
       configuraciones_corte:configuraciones_corte(id, variante_id, costo_confeccion, costo_empaque,
-        precio_tela_metro, total_metros_lineales, material_id, es_configuracion_actual, activo,
+        precio_tela_metro, total_metros_lineales, porcentaje_desperdicio, material_id,
+        es_configuracion_actual, activo,
         material:materiales(id, costo_unitario))
     `)
     .eq('activo', true)
@@ -3750,6 +3751,111 @@ export const completarOrdenProduccion = async (ordenId) => {
     .single();
 
   return { data: ordenActualizada, error: handleRLSError(errFinal) };
+};
+
+// Recalcula y PERSISTE `costo_unitario` desde el patrón de corte vigente + la
+// receta, con la MISMA fórmula que `calcularVariante` (la que el usuario ve en
+// Productos y Stocks), para que el costo mostrado y el guardado no diverjan.
+//
+// Por qué existe: al guardar el patrón BASE solo se escribía el costo en el
+// producto, así que las variantes que HEREDAN ese patrón se quedaban con el
+// costo viejo para siempre. Caso real (3-sep-2026): las 4 variantes Individual
+// del edredón p38 seguían en $50 contra ~$245 de costo real, con 10 piezas en
+// stock — y ese $50 ya se había congelado en el `costo_snapshot` de una
+// cotización que se convirtió en venta.
+//
+// `varianteId = null` significa "se guardó el patrón base": actualiza el
+// producto y toda variante activa que herede ese patrón. Las variantes con
+// patrón propio NO se tocan: su costo sale de otro patrón.
+export const recalcularCostosDesdePatron = async (productoId, varianteId = null) => {
+  if (!supabase) return { data: null, error: 'Supabase no configurado' };
+  const pId = parseInt(productoId);
+  if (!pId) return { data: null, error: { message: 'Producto inválido' } };
+
+  const [resRecetas, resConfigs, resVariantes] = await Promise.all([
+    supabase.from('recetas')
+      .select('id, variante_id, material_id, cantidad, opcional, activo, material:materiales(id, costo_unitario, categoria)')
+      .eq('producto_id', pId).eq('activo', true),
+    supabase.from('configuraciones_corte')
+      .select('id, variante_id, material_id, precio_tela_metro, total_metros_lineales, porcentaje_desperdicio, costo_confeccion, costo_empaque')
+      .eq('producto_id', pId).eq('activo', true).eq('es_configuracion_actual', true),
+    supabase.from('variantes_producto')
+      .select('id').eq('producto_id', pId).eq('activo', true),
+  ]);
+  const errCarga = resRecetas.error || resConfigs.error || resVariantes.error;
+  if (errCarga) return { data: null, error: handleRLSError(errCarga) };
+
+  const recetas = resRecetas.data || [];
+  const configs = resConfigs.data || [];
+  const variantes = resVariantes.data || [];
+
+  // Precio vivo de las telas: el patrón guarda `precio_tela_metro` como copia y
+  // puede quedar viejo. `calcularVariante` prefiere el costo actual del material.
+  const idsMaterial = [...new Set(configs.map(c => c.material_id).filter(Boolean))];
+  let preciosMaterial = {};
+  if (idsMaterial.length > 0) {
+    const { data: mats, error: errMat } = await supabase
+      .from('materiales').select('id, costo_unitario').in('id', idsMaterial);
+    if (errMat) return { data: null, error: handleRLSError(errMat) };
+    preciosMaterial = Object.fromEntries((mats || []).map(m => [m.id, parseFloat(m.costo_unitario) || 0]));
+  }
+
+  const configBase = configs.find(c => c.variante_id === null) || null;
+  const configDe = (vId) => configs.find(c => c.variante_id === vId) || configBase;
+
+  const costoDe = (vId) => {
+    const config = configDe(vId);
+    if (!config) return null;
+
+    // Merma SOLO en telas: un consumible no se corta, así que no merma.
+    const factorMerma = 1 + (parseFloat(config.porcentaje_desperdicio) || 0) / 100;
+    const factorDe = (mat) => (mat?.categoria === 'tela' ? factorMerma : 1);
+
+    // La tela PRIMARIA no suma aquí: viene del patrón (se excluye por material_id).
+    const insumos = recetas
+      .filter(r => r.activo && !r.opcional
+        && (r.variante_id === null || r.variante_id === vId)
+        && r.material_id !== config.material_id)
+      .reduce((acc, r) => acc + (parseFloat(r.cantidad) || 0) * factorDe(r.material) * (parseFloat(r.material?.costo_unitario) || 0), 0);
+
+    // `total_metros_lineales` ya trae la merma incorporada por el trigger.
+    const metros = parseFloat(config.total_metros_lineales) || 0;
+    // Igual que `calcularVariante`: si el material vale 0 (aún sin compra
+    // registrada), se usa el precio capturado en el patrón.
+    const precio = preciosMaterial[config.material_id] || (parseFloat(config.precio_tela_metro) || 0);
+    const servicios = (parseFloat(config.costo_confeccion) || 0) + (parseFloat(config.costo_empaque) || 0);
+
+    return Math.round((insumos + metros * precio + servicios) * 100) / 100;
+  };
+
+  // Caso 1: se guardó el patrón de UNA variante. Solo esa cambia.
+  if (varianteId != null) {
+    const vId = parseInt(varianteId);
+    const costo = costoDe(vId);
+    if (costo == null) return { data: null, error: { message: 'La variante no tiene patrón de corte vigente' } };
+    const { error } = await updateVariante(vId, { costo_unitario: costo });
+    if (error) return { data: null, error };
+    return { data: { producto: null, variantes: [{ id: vId, costo }] }, error: null };
+  }
+
+  // Caso 2: patrón BASE. Actualiza el producto...
+  const costoBase = costoDe(null);
+  if (costoBase == null) return { data: null, error: { message: 'No hay patrón de corte base vigente' } };
+  const { error: errProd } = await updateProducto(pId, { costo_unitario: costoBase });
+  if (errProd) return { data: null, error: errProd };
+
+  // ...y toda variante activa SIN patrón propio, que es la que lo hereda.
+  const herederas = variantes.filter(v => !configs.some(c => c.variante_id === v.id));
+  const actualizadas = [];
+  for (const v of herederas) {
+    const costo = costoDe(v.id);
+    if (costo == null) continue;
+    const { error } = await updateVariante(v.id, { costo_unitario: costo });
+    if (error) return { data: { producto: costoBase, variantes: actualizadas }, error };
+    actualizadas.push({ id: v.id, costo });
+  }
+
+  return { data: { producto: costoBase, variantes: actualizadas }, error: null };
 };
 
 // Calcula la materia prima necesaria para producir `cantidad` piezas de una
