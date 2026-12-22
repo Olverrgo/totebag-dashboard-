@@ -5201,7 +5201,10 @@ const SalidasView = ({ isAdmin }) => {
           }
         }
 
-        setMensaje({ tipo: 'exito', texto: 'Salida registrada correctamente' });
+        const sinCaja = result.data?.montoSinCaja || 0;
+        setMensaje(sinCaja > 0
+          ? { tipo: 'error', texto: `Salida registrada, pero ${formatearMonedaSalida(sinCaja)} no se registraron en Caja. Captura ese ingreso a mano en Caja.` }
+          : { tipo: 'exito', texto: 'Salida registrada correctamente' });
 
         // Recargar movimientos
         const { data: newMovs } = await getMovimientosStock();
@@ -5210,7 +5213,7 @@ const SalidasView = ({ isAdmin }) => {
         // Resetear formulario
         setFormSalida({ productoId: '', varianteId: '', clienteId: '', tipoMovimiento: 'consignacion', cantidad: 0, precioUnitario: 0, notas: '' });
         setMostrarFormulario(false);
-        setTimeout(() => setMensaje({ tipo: '', texto: '' }), 3000);
+        if (!sinCaja) setTimeout(() => setMensaje({ tipo: '', texto: '' }), 3000);
       }
     } catch (err) {
       setMensaje({ tipo: 'error', texto: 'Error: ' + err.message });
@@ -6438,22 +6441,38 @@ const VentasView = ({ isAdmin }) => {
       // El backend ahora maneja la distribución FIFO y genera el folio de abono oficial
       const { data, error } = await registrarAbonoCliente(clienteId, monto, ventasCliente, metodoPago);
 
+      const montoAplicado = (data?.aplicados || []).reduce((s, a) => s + a.monto, 0);
+
       if (error) {
-        setMensaje({ tipo: 'error', texto: 'Error: ' + error.message });
+        // El abono se reparte en varias operaciones: si falla a la mitad, lo anterior ya
+        // quedó aplicado. Decirlo y recargar para que no se vuelva a capturar completo.
+        const texto = montoAplicado > 0
+          ? `El abono quedó INCOMPLETO: se aplicaron ${formatearMoneda(montoAplicado)} de ${formatearMoneda(monto)}. Captura solo lo que falta. Error: ${error.message}`
+            + (data.montoSinCaja > 0 ? ` Además, ${formatearMoneda(data.montoSinCaja)} no se registraron en Caja: captúralos ahí a mano.` : '')
+          : 'Error: ' + error.message;
+        setMensaje({ tipo: 'error', texto });
+        if (montoAplicado > 0) {
+          setMostrarPago(null);
+          cargarDatos();
+        }
       } else {
-        const cliente = clientes.find(c => c.id === clienteId);
+        // clienteId llega como texto (llave de Object.entries)
+        const cliente = clientes.find(c => c.id === Number(clienteId));
+        const saldoRestante = data.saldo_resultante;
         const abonoData = {
           folio: data.folio,
-          clienteNombre: cliente?.nombre || 'Cliente',
+          clienteNombre: cliente?.nombre || ventasCliente[0]?.cliente_nombre || 'Cliente',
           clienteTel: cliente?.telefono || '',
-          monto,
+          monto: montoAplicado,
           metodoPago,
           aplicados: data.aplicados.map(a => {
-            const v = ventasCliente.find(x => x.id === a.venta_id);
-            return v?.folio_operacion || `Ref: ${a.venta_id}`;
+            const v = ventasCliente.find(x => x.id === a.venta_id && !!x._es_servicio === a.es_servicio);
+            return v?.folio_operacion || `${a.es_servicio ? 'Maquila' : 'Ref'}: ${a.venta_id}`;
           }),
-          saldoAnterior: (data.saldo_resultante || 0) + monto,
-          saldoRestante: data.saldo_resultante
+          saldoAnterior: saldoRestante == null ? null : saldoRestante + montoAplicado,
+          saldoRestante,
+          montoSinCaja: data.montoSinCaja,
+          sobrante: data.sobrante > 0.005 ? data.sobrante : 0
         };
 
         setAbonoExitoso(abonoData);
@@ -7658,6 +7677,17 @@ const VentasView = ({ isAdmin }) => {
               El pago se ha aplicado correctamente y se ha generado el folio oficial <b>{abonoExitoso.folio}</b>.
             </p>
 
+            {abonoExitoso.montoSinCaja > 0 && (
+              <div role="alert" style={{ background: '#FDECEA', color: '#922B21', border: '1px solid #E74C3C', borderRadius: '12px', padding: '12px 14px', marginBottom: '15px', fontSize: '13px', textAlign: 'left' }}>
+                <b>⚠️ {formatearMoneda(abonoExitoso.montoSinCaja)} no se registraron en Caja.</b> La deuda sí bajó. Captura ese ingreso a mano en Caja; no repitas el abono.
+              </div>
+            )}
+            {abonoExitoso.sobrante > 0 && (
+              <div role="alert" style={{ background: '#FEF5E7', color: '#7E5109', border: '1px solid #F39C12', borderRadius: '12px', padding: '12px 14px', marginBottom: '15px', fontSize: '13px', textAlign: 'left' }}>
+                Sobraron <b>{formatearMoneda(abonoExitoso.sobrante)}</b>: el monto era mayor que la deuda y esa parte no se registró.
+              </div>
+            )}
+
             <div style={{ background: colors.cotton, borderRadius: '16px', padding: '20px', marginBottom: '25px', textAlign: 'left' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '8px' }}>
                 <span style={{ fontSize: '13px', color: colors.camel }}>Monto abonado:</span>
@@ -7665,7 +7695,7 @@ const VentasView = ({ isAdmin }) => {
               </div>
               <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                 <span style={{ fontSize: '13px', color: colors.camel }}>Nuevo saldo:</span>
-                <span style={{ fontWeight: 800, fontSize: '16px', color: colors.terracotta }}>{formatearMoneda(abonoExitoso.saldoRestante)}</span>
+                <span style={{ fontWeight: 800, fontSize: '16px', color: colors.terracotta }}>{abonoExitoso.saldoRestante == null ? 'No disponible' : formatearMoneda(abonoExitoso.saldoRestante)}</span>
               </div>
             </div>
 
@@ -7687,7 +7717,7 @@ const VentasView = ({ isAdmin }) => {
                                 `*Folio:* ${abonoExitoso.folio}\n` +
                                 `*Cliente:* ${abonoExitoso.clienteNombre}\n` +
                                 `*Monto:* ${formatearMoneda(abonoExitoso.monto)}\n` +
-                                `*Saldo Restante:* ${formatearMoneda(abonoExitoso.saldoRestante)}\n\n` +
+                                (abonoExitoso.saldoRestante == null ? '\n' : `*Saldo Restante:* ${formatearMoneda(abonoExitoso.saldoRestante)}\n\n`) +
                                 `Gracias por su pago.`;
                     const tel = abonoExitoso.clienteTel ? abonoExitoso.clienteTel.replace(/\D/g, '') : '';
                     window.open(`https://wa.me/${tel}?text=${encodeURIComponent(msg)}`, '_blank');
@@ -7702,7 +7732,7 @@ const VentasView = ({ isAdmin }) => {
                 <button
                   onClick={() => {
                     const subject = `Recibo de Pago - ${abonoExitoso.folio}`;
-                    const body = `Hola ${abonoExitoso.clienteNombre},\n\nLe enviamos el comprobante de su abono por ${formatearMoneda(abonoExitoso.monto)}.\nFolio: ${abonoExitoso.folio}\nSaldo restante: ${formatearMoneda(abonoExitoso.saldoRestante)}\n\nGracias por su preferencia.`;
+                    const body = `Hola ${abonoExitoso.clienteNombre},\n\nLe enviamos el comprobante de su abono por ${formatearMoneda(abonoExitoso.monto)}.\nFolio: ${abonoExitoso.folio}${abonoExitoso.saldoRestante == null ? '' : `\nSaldo restante: ${formatearMoneda(abonoExitoso.saldoRestante)}`}\n\nGracias por su preferencia.`;
                     window.open(`mailto:?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`, '_blank');
                   }}
                   style={{
@@ -9241,16 +9271,18 @@ const ServiciosView = ({ isAdmin }) => {
     }
     setGuardando(true);
     try {
-      const { error } = await registrarPagoServicio(servicioId, monto, metodoPagoServicio);
+      const { error, avisoCaja } = await registrarPagoServicio(servicioId, monto, metodoPagoServicio);
       if (error) {
         setMensaje({ tipo: 'error', texto: 'Error: ' + error.message });
       } else {
-        setMensaje({ tipo: 'exito', texto: 'Pago registrado' });
+        setMensaje(avisoCaja
+          ? { tipo: 'error', texto: `Pago aplicado al servicio, pero ${formatearMoneda(avisoCaja.monto)} no se registraron en Caja. Captura ese ingreso a mano en Caja; no repitas el pago.` }
+          : { tipo: 'exito', texto: 'Pago registrado' });
         setMostrarPago(null);
         setMontoPago('');
         setMetodoPagoServicio('efectivo');
         cargarDatos();
-        setTimeout(() => setMensaje({ tipo: '', texto: '' }), 2000);
+        if (!avisoCaja) setTimeout(() => setMensaje({ tipo: '', texto: '' }), 2000);
       }
     } catch (err) {
       setMensaje({ tipo: 'error', texto: 'Error: ' + err.message });

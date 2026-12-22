@@ -1702,7 +1702,9 @@ export const registrarPagoVenta = async (ventaId, montoPago, options = {}, metod
     }
   }
 
-  // Registrar ingreso automático en caja
+  // Registrar ingreso automático en caja. Si falla, el pago YA quedó aplicado a la
+  // venta: se devuelve `avisoCaja` para que la UI lo diga en vez de ocultarlo.
+  let avisoCaja = null;
   if (montoReal > 0) {
     const categoriaCaja = esConsignacion ? 'cobro_consignacion' : 'cobro_venta';
     const descripcionCaja = esConsignacion
@@ -1724,15 +1726,38 @@ export const registrarPagoVenta = async (ventaId, montoPago, options = {}, metod
       .single();
     if (cajaError) {
       console.error('Error creando movimiento de caja en registrarPagoVenta:', cajaError);
+      avisoCaja = { monto: montoReal, mensaje: cajaError.message };
     }
   }
 
-  return { data, error: null };
+  return { data, error: null, avisoCaja };
 };
 
 // =====================================================
 // ABONO DE CLIENTE COMO EVENTO ÚNICO + ESTADO DE CUENTA (Fase 12)
 // =====================================================
+
+// Deuda viva de un cliente, con la MISMA definición que BalanceView: ventas activas
+// no canceladas (consignación y directas) + servicios de maquila activos.
+// Sin clienteId (0/null) = registros sin cliente asignado.
+export const getSaldoCliente = async (clienteId) => {
+  if (!supabase) return { data: null, error: 'Supabase no configurado' };
+  const id = Number(clienteId) || null;
+  const delCliente = (q) => (id ? q.eq('cliente_id', id) : q.is('cliente_id', null));
+
+  const [ventasRes, serviciosRes] = await Promise.all([
+    delCliente(supabase.from('ventas').select('total, monto_pagado, estado_pago').eq('activo', true)),
+    delCliente(supabase.from('servicios_maquila').select('total, monto_pagado').eq('activo', true))
+  ]);
+  const error = ventasRes.error || serviciosRes.error;
+  if (error) return { data: null, error: handleRLSError(error) };
+
+  const saldo = [
+    ...ventasRes.data.filter(v => v.estado_pago !== 'cancelado'),
+    ...serviciosRes.data
+  ].reduce((s, r) => s + Math.max(0, (parseFloat(r.total) || 0) - (parseFloat(r.monto_pagado) || 0)), 0);
+  return { data: saldo, error: null };
+};
 
 // Registra UN abono del cliente distribuyéndolo FIFO entre sus ventas
 // pendientes, pero estampando un MISMO folio de abono (AB-AAAA-MM-NNN) en
@@ -1759,6 +1784,7 @@ export const registrarAbonoCliente = async (clienteId, monto, ventas, metodoPago
   let montoRestante = montoNum;
   const ventasOrdenadas = [...ventas].sort((a, b) => new Date(a.created_at) - new Date(b.created_at));
   const aplicados = [];
+  let montoSinCaja = 0; // aplicado a la deuda pero cuyo ingreso en caja falló
 
   for (const venta of ventasOrdenadas) {
     if (montoRestante <= 0) break;
@@ -1774,31 +1800,20 @@ export const registrarAbonoCliente = async (clienteId, monto, ventas, metodoPago
       res = await registrarPagoVenta(venta.id, montoAplicar, { abonoGrupo }, metodoPago);
     }
     if (res.error) {
-      return { data: { folio: abonoGrupo, aplicados }, error: res.error };
+      return { data: { folio: abonoGrupo, aplicados, montoSinCaja }, error: res.error };
     }
-    aplicados.push({ venta_id: venta.id, monto: montoAplicar });
+    if (res.avisoCaja) montoSinCaja += res.avisoCaja.monto;
+    aplicados.push({ venta_id: venta.id, monto: montoAplicar, es_servicio: !!venta._es_servicio });
     montoRestante -= montoAplicar;
   }
 
-  // Saldo pendiente del cliente DESPUÉS del abono (consignación, vivo) → para el recibo de pago
-  let saldoResultante = null;
-  try {
-    const { data: vts } = await supabase
-      .from('ventas')
-      .select('monto_pendiente, tipo_venta')
-      .eq('cliente_id', clienteId)
-      .eq('activo', true);
-    if (vts) {
-      saldoResultante = vts
-        .filter(v => v.tipo_venta === 'consignacion')
-        .reduce((s, v) => s + (parseFloat(v.monto_pendiente) || 0), 0);
-    }
-  } catch (e) {
-    console.error('No se pudo calcular saldo resultante:', e);
-  }
+  // Saldo pendiente del cliente DESPUÉS del abono → para el recibo de pago.
+  // null = no se pudo consultar (el recibo NO debe mostrarlo como $0).
+  const { data: saldoResultante, error: saldoError } = await getSaldoCliente(clienteId);
+  if (saldoError) console.error('No se pudo calcular saldo resultante:', saldoError);
 
   return {
-    data: { folio: abonoGrupo, aplicados, sobrante: montoRestante, saldo_resultante: saldoResultante },
+    data: { folio: abonoGrupo, aplicados, sobrante: montoRestante, montoSinCaja, saldo_resultante: saldoResultante },
     folio: abonoGrupo,
     saldo_resultante: saldoResultante,
     error: null
@@ -2129,6 +2144,7 @@ export const registrarVentaConsignacion = async (movimiento, datosVenta) => {
   // 3. Registrar pago en las ventas pendientes (FIFO) usando registrarPagoVenta centralizado
   let cantidadPorPagar = datosVenta.cantidad;
   const ventasActualizadas = [];
+  let montoSinCaja = 0;
 
   for (const venta of (ventasPendientes || [])) {
     if (cantidadPorPagar <= 0) break;
@@ -2140,7 +2156,8 @@ export const registrarVentaConsignacion = async (movimiento, datosVenta) => {
     if (montoAPagar > 0) {
       // registrarPagoVenta maneja: monto_pagado, estado_pago, stock_consignacion y movimiento_caja
       // skipMovimientoStock porque ya creamos el movimiento arriba
-      const { data: ventaActualizada, error: pagoError } = await registrarPagoVenta(venta.id, montoAPagar, { skipMovimientoStock: true });
+      const { data: ventaActualizada, error: pagoError, avisoCaja } = await registrarPagoVenta(venta.id, montoAPagar, { skipMovimientoStock: true });
+      if (avisoCaja) montoSinCaja += avisoCaja.monto;
       if (!pagoError && ventaActualizada) {
         ventasActualizadas.push(ventaActualizada);
       }
@@ -2150,7 +2167,7 @@ export const registrarVentaConsignacion = async (movimiento, datosVenta) => {
   }
 
   return {
-    data: { movimiento: movData, ventasActualizadas },
+    data: { movimiento: movData, ventasActualizadas, montoSinCaja },
     error: null
   };
 };
@@ -2880,8 +2897,9 @@ export const registrarPagoServicio = async (servicioId, montoPago, metodoPago = 
     .single();
 
   // Registrar ingreso en caja (el cliente nos paga por el servicio)
+  let avisoCaja = null;
   if (!error && montoReal > 0) {
-    await supabase
+    const { error: cajaError } = await supabase
       .from('movimientos_caja')
       .insert([{
         tipo: 'ingreso',
@@ -2891,9 +2909,13 @@ export const registrarPagoServicio = async (servicioId, montoPago, metodoPago = 
         descripcion: `Cobro servicio maquila - Servicio #${servicioId}`,
         servicio_id: servicioId
       }]);
+    if (cajaError) {
+      console.error('Error creando movimiento de caja en registrarPagoServicio:', cajaError);
+      avisoCaja = { monto: montoReal, mensaje: cajaError.message };
+    }
   }
 
-  return { data, error: handleRLSError(error) };
+  return { data, error: handleRLSError(error), avisoCaja };
 };
 
 // =====================================================

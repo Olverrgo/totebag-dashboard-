@@ -205,7 +205,9 @@ export const generarReciboAbonoPDF = (data) => {
   
   doc.setFontSize(11);
   doc.text(`Saldo Anterior:`, 20, 155);
-  doc.text(formatCurrency(saldoAnterior), 190, 155, { align: 'right' });
+  // null = no se pudo consultar el saldo; no imprimirlo como $0
+  const formatSaldo = (val) => (val == null ? 'No disponible' : formatCurrency(val));
+  doc.text(formatSaldo(saldoAnterior), 190, 155, { align: 'right' });
   
   doc.text(`Monto Abonado:`, 20, 162);
   doc.text(`- ${formatCurrency(monto)}`, 190, 162, { align: 'right' });
@@ -213,7 +215,7 @@ export const generarReciboAbonoPDF = (data) => {
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(13);
   doc.text(`NUEVO SALDO PENDIENTE:`, 20, 172);
-  doc.text(formatCurrency(saldoRestante), 190, 172, { align: 'right' });
+  doc.text(formatSaldo(saldoRestante), 190, 172, { align: 'right' });
 
   // Firma / Sellos
   doc.line(65, 230, 145, 230);
