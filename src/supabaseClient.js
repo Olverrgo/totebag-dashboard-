@@ -623,6 +623,20 @@ export const getProductos = async (categoriaId = null, subcategoriaId = null) =>
         if (totales.length > 0) {
           prod.costo_desde = Math.min(...totales);
           prod.costo_hasta = Math.max(...totales);
+        } else if (variantesActivas.length === 0) {
+          // Producto SIN variantes: el costo vive a nivel producto. Sin esto
+          // costo_desde quedaba null, la cotización guardaba costo_snapshot = 0
+          // y la venta heredaba ese $0 (utilidad inflada, sin piso de precio).
+          // Solo se calcula en vivo si hay patrón a nivel producto; si no lo hay
+          // (o cuelga de una variante inactiva) el cálculo saldría incompleto y
+          // se usa el costo ya guardado.
+          const tienePatronBase = configsVigentes.some(c => c.variante_id === null);
+          const costoVivo = tienePatronBase ? calcularVariante(null).costo_total : 0;
+          const costoBase = costoVivo > 0 ? costoVivo : (parseFloat(prod.costo_unitario) || 0);
+          if (costoBase > 0) {
+            prod.costo_desde = costoBase;
+            prod.costo_hasta = costoBase;
+          }
         }
       }
     });
@@ -4384,7 +4398,7 @@ export const getCotizacionDetalle = async (cotizacionId) => {
     .from('detalle_cotizacion')
     .select(`
       *,
-      productos (linea_nombre),
+      productos (linea_nombre, costo_unitario),
       variantes_producto (sku, material, color, talla)
     `)
     .eq('cotizacion_id', cotizacionId);
@@ -4622,7 +4636,11 @@ export const convertirCotizacionEnVenta = async (cotizacion, opciones = {}) => {
     variante_id: d.variante_id,
     cantidad: d.cantidad,
     precio_unitario: d.precio_unitario,
-    costo_unitario: d.costo_snapshot,
+    // Cotizaciones viejas de productos sin variantes traen costo_snapshot = 0:
+    // se usa el costo actual del producto para no registrar la venta en $0.
+    costo_unitario: parseFloat(d.costo_snapshot) > 0
+      ? d.costo_snapshot
+      : (d.variante_id == null ? (parseFloat(d.productos?.costo_unitario) || 0) : 0),
     producto_nombre: d.descripcion || d.productos?.linea_nombre || 'Producto'
   }));
 
